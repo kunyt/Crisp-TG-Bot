@@ -40,6 +40,7 @@ export type TelegramApi = Pick<
   | "editMessageText"
   | "editMessageReplyMarkup"
   | "pinChatMessage"
+  | "unpinChatMessage"
 >;
 
 type MediaKind = "photo" | "document" | "animation" | "audio";
@@ -109,8 +110,10 @@ export class Bridge {
   private readonly limitNotices = new Map<string, number>();
   private readonly draftsInFlight = new Set<number>();
 
-  /** Wait before checking whether an operator echo is ours: RTM can beat the HTTP response. */
-  echoGraceMs = 2000;
+  /** Sends to Crisp still waiting for their HTTP response, per conversation (see onOperatorMessage). */
+  private readonly sending = new Map<string, Set<Promise<unknown>>>();
+  /** Longest wait for our own pending sends before deciding an operator message is not ours. */
+  echoWaitMs = 15_000;
   refreshDelayMs = 3000;
 
   constructor(deps: BridgeDeps) {
@@ -130,6 +133,35 @@ export class Bridge {
 
   private ours(data: Incoming): boolean {
     return data.website_id === this.websiteId && Boolean(data.session_id);
+  }
+
+  /**
+   * Send to Crisp and remember the fingerprint, so the RTM echo of this message is not mirrored
+   * back into the topic. The send is tracked while in flight because the echo can arrive first.
+   */
+  private async sendToCrisp(sessionId: string, send: () => Promise<number | undefined>): Promise<void> {
+    const pending = send();
+    let set = this.sending.get(sessionId);
+    if (!set) this.sending.set(sessionId, (set = new Set()));
+    set.add(pending);
+    try {
+      this.rememberFingerprint(await pending);
+    } finally {
+      set.delete(pending);
+      if (set.size === 0 && this.sending.get(sessionId) === set) this.sending.delete(sessionId);
+    }
+  }
+
+  /** Wait (bounded) until this bridge's in-flight sends to a conversation have finished. */
+  private async ownSendsSettled(sessionId: string): Promise<void> {
+    const pending = [...(this.sending.get(sessionId) ?? [])];
+    if (pending.length === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise((resolve) => (timer = setTimeout(resolve, this.echoWaitMs))),
+    ]);
+    clearTimeout(timer);
   }
 
   private rememberFingerprint(fingerprint: number | undefined): void {
@@ -225,6 +257,18 @@ export class Bridge {
       if (error.includes("not modified")) return;
       if (error.includes("not found")) return this.postHeader(session, meta);
       log.warn(`Could not update header for ${session.sessionId}: ${describeError(err)}`);
+    }
+  }
+
+  /** Post a fresh header at the bottom of the topic and unpin the old one (`/info`). */
+  async repostHeader(session: Session): Promise<void> {
+    const old = session.headerMessageId;
+    session.headerMessageId = null;
+    await this.refreshHeader(session);
+    if (old && old !== session.headerMessageId) {
+      await this.tg
+        .unpinChatMessage(this.groupId, old)
+        .catch((err: unknown) => log.debug(`Could not unpin the old header: ${describeError(err)}`));
     }
   }
 
@@ -546,7 +590,7 @@ export class Bridge {
   private async sendAutomatic(session: Session, reply: string, label: string): Promise<void> {
     const sid = session.sessionId;
     try {
-      this.rememberFingerprint(await this.crisp.sendText(sid, reply, this.cfg.crisp.botName, this.cfg.crisp.botAvatar));
+      await this.sendToCrisp(sid, () => this.crisp.sendText(sid, reply, this.cfg.crisp.botName, this.cfg.crisp.botAvatar));
     } catch (err) {
       log.error(`Could not deliver automatic reply to ${sid}: ${describeError(err)}`);
       return this.postText(session, `⚠️ ${label}发送失败：${esc(describeError(err))}`);
@@ -593,8 +637,9 @@ export class Bridge {
     if (!draft) return false;
     this.draftsInFlight.add(id);
     try {
-      const fingerprint = await this.crisp.sendText(draft.sessionId, draft.text, this.cfg.crisp.botName, this.cfg.crisp.botAvatar);
-      this.rememberFingerprint(fingerprint);
+      await this.sendToCrisp(draft.sessionId, () =>
+        this.crisp.sendText(draft.sessionId, draft.text, this.cfg.crisp.botName, this.cfg.crisp.botAvatar),
+      );
       this.store.takeDraft(id);
       this.store.touch(draft.sessionId);
       return true;
@@ -610,8 +655,11 @@ export class Bridge {
   /** RTM `message:received`: an operator replied, possibly from the Crisp dashboard. */
   onOperatorMessage = async (data: EventsMessageReceived): Promise<void> => {
     if (!this.ours(data) || data.from !== "operator") return;
-    await new Promise((resolve) => setTimeout(resolve, this.echoGraceMs));
+    // The echo of our own send can arrive before Crisp's HTTP response tells us its fingerprint,
+    // so wait for this conversation's in-flight sends before deciding.
     if (this.ownFingerprints.has(data.fingerprint)) return; // sent by this bot
+    await this.ownSendsSettled(data.session_id);
+    if (this.ownFingerprints.has(data.fingerprint)) return;
     await this.mutex.run(data.session_id, async () => {
       const session = this.store.get(data.session_id);
       if (!session) return;
@@ -656,13 +704,9 @@ export class Bridge {
   }
 
   async operatorText(session: Session, text: string, displayName?: string): Promise<void> {
-    const fingerprint = await this.crisp.sendText(
-      session.sessionId,
-      text,
-      this.operatorName(displayName),
-      this.cfg.crisp.operatorAvatar,
+    await this.sendToCrisp(session.sessionId, () =>
+      this.crisp.sendText(session.sessionId, text, this.operatorName(displayName), this.cfg.crisp.operatorAvatar),
     );
-    this.rememberFingerprint(fingerprint);
     await this.afterOperatorReply(session, text);
   }
 
@@ -671,11 +715,11 @@ export class Bridge {
     const url = await this.uploader.upload(data, filename, mime);
     const name = this.operatorName(displayName);
     const avatar = this.cfg.crisp.operatorAvatar;
-    const fingerprint =
+    await this.sendToCrisp(session.sessionId, () =>
       this.cfg.easyimages.sendAs === "file"
-        ? await this.crisp.sendFile(session.sessionId, url, filename, mime, name, avatar)
-        : await this.crisp.sendText(session.sessionId, `![Image](${url})`, name, avatar);
-    this.rememberFingerprint(fingerprint);
+        ? this.crisp.sendFile(session.sessionId, url, filename, mime, name, avatar)
+        : this.crisp.sendText(session.sessionId, `![Image](${url})`, name, avatar),
+    );
     await this.afterOperatorReply(session);
   }
 
@@ -717,6 +761,25 @@ export class Bridge {
   }
 
   // ================================================================ maintenance
+
+  /** Wait (at most `timeoutMs`) for queued visitor messages and in-flight replies to finish. */
+  async idle(timeoutMs = 10_000): Promise<boolean> {
+    const work = (async () => {
+      for (;;) {
+        await this.mutex.idle();
+        await Promise.allSettled([...this.sending.values()].flatMap((set) => [...set]));
+        if (this.inbox.size === 0 && this.sending.size === 0) return true;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    })();
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), timeoutMs)));
+    try {
+      return await Promise.race([work, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   async expireIdleSessions(maxIdleDays: number): Promise<number> {
     const expired = this.store.idleSince(Date.now() / 1000 - maxIdleDays * 86400);

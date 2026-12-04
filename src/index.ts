@@ -27,7 +27,10 @@ async function main(): Promise<number> {
     process.exit(code);
   };
   // A fatal runtime error exits with 1 so systemd (Restart=on-failure) starts a fresh process.
-  const app = createApp(cfg, { onFatal: () => void shutdown("Fatal error", 1) });
+  // A configuration problem found while running exits with 2 so systemd does not restart in a loop.
+  const app = createApp(cfg, {
+    onFatal: (err) => void shutdown("Fatal error", err instanceof ConfigError ? 2 : 1),
+  });
   process.once("SIGINT", () => void shutdown("Received SIGINT", 0));
   process.once("SIGTERM", () => void shutdown("Received SIGTERM", 0));
 
@@ -36,12 +39,16 @@ async function main(): Promise<number> {
   } catch (err) {
     log.error(`Startup failed: ${describeError(err)}`);
     await app.stop().catch(() => undefined);
-    return 1;
+    return err instanceof ConfigError ? 2 : 1;
   }
   return -1; // keep running
 }
 
 process.on("unhandledRejection", (reason) => log.error(`Unhandled rejection: ${describeError(reason)}`, reason));
+process.on("uncaughtException", (err) => {
+  log.error(`Uncaught exception: ${describeError(err)}`, err);
+  process.exit(1);
+});
 
 main().then((code) => {
   if (code >= 0) process.exit(code);

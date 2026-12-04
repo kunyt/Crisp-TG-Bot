@@ -5,7 +5,8 @@
 ## 功能
 
 - 每个 Crisp 会话自动创建一个 TG 话题，置顶访客信息（邮箱、电话、位置、设备、自定义数据，兼容 V2Board 套餐/流量字段）
-- 访客的文字、图片、文件、音频转发到话题；客服在话题内回复文字/图片发回访客
+- 访客的文字、图片、文件、音频转发到话题；客服在话题内回复文字/图片发回访客，加粗、斜体、删除线、代码和链接会转成 Crisp 的 Markdown 格式（下划线等无法对应的格式按纯文本发送）
+- 客服编辑已发出的消息时会提示「修改不会同步给访客」；`/info` 重新置顶访客信息时会取消旧的置顶
 - 发送成功打 👌 反应，失败在话题内明确提示，不会静默丢消息
 - 访客消息不丢：转发到 TG 成功后才在 Crisp 标记已读；RTM 断线或程序重启期间的访客消息，重连后自动从 Crisp 补发（带「补发」标记，按指纹去重），转发失败的每 5 分钟重试
 - 群内限流时（Telegram 限制单群约 20 条/分钟），同一会话积压的文字合并为一条发送，积压过多会在日志中告警
@@ -47,7 +48,7 @@ sudo systemctl start crisp-tg-bot && journalctl -u crisp-tg-bot -f
 - 生成加固过的 `crisp-tg-bot.service`：以临时用户（`DynamicUser`）运行，配置文件仅 root 可读，通过 `LoadCredential` 交给服务，数据保存在 `/var/lib/crisp-tg-bot`；
 - 重复执行即为升级：旧版本保留在 `/opt/crisp-tg-bot.prev`；构建失败时不动正在运行的版本，重启后 15 秒内服务没有稳定运行则自动回滚。也可以手动回滚：`sudo deploy/debian/install.sh --rollback`。
 
-Telegram 轮询因致命错误停止时（如 Token 被吊销、同一 Bot 在别处也在运行），进程会以退出码 1 退出，由 systemd 自动重启；配置错误则以退出码 2 退出且不重启。
+Telegram 轮询因致命错误停止时（如 Token 被吊销、同一 Bot 在别处也在运行），进程会以退出码 1 退出，由 systemd 自动重启。配置错误（包括 Crisp 插件密钥失效、数据库来自更新的版本）则以退出码 2 退出且不重启，请查看日志修正后手动启动。
 
 额外的环境变量可写在 `/etc/crisp-tg-bot/env`。
 
@@ -61,7 +62,13 @@ cp config.yml.example config.yml && nano config.yml
 npm run build && npm start      # 开发时可用 npm run dev
 ```
 
-会话数据库默认保存在 `./data/sessions.sqlite3`，请做好备份。
+会话数据库默认保存在 `./data/sessions.sqlite3`。
+
+### 备份
+
+程序每天把数据库完整备份到数据目录下的 `backups/sessions-日期.sqlite3`（systemd 部署时为 `/var/lib/crisp-tg-bot/backups/`），保留最近 7 份。备份用 SQLite 的 `VACUUM INTO` 生成，运行中也是一致的；请不要直接复制正在使用的 `sessions.sqlite3`（WAL 模式下可能得到不完整的副本）。恢复时停止服务，用备份文件替换 `sessions.sqlite3` 并删除同目录的 `-wal`、`-shm` 文件后再启动。
+
+数据库带有结构版本号：回滚到旧版程序时如果数据库已被新版升级，程序会拒绝启动并提示，而不是写坏数据。
 
 ## 配置
 
@@ -128,6 +135,7 @@ src/
 ├── access.ts      客服权限（群管理员 / admins 白名单）
 ├── store.ts       node:sqlite 会话存储与访客消息投递记录
 ├── backlog.ts     TG 发送队列积压监控
+├── markdown.ts    TG 消息格式 → Crisp Markdown
 ├── mutex.ts       按会话串行的 FIFO 锁
 ├── ai.ts / autoreply.ts / images.ts / formatting.ts / logger.ts
 test/              Vitest 用例
@@ -142,7 +150,7 @@ npm run typecheck
 npm test
 ```
 
-CI 在 Node.js 26 上运行类型检查、测试与构建，并在 `debian:trixie` 容器中实际运行安装脚本。
+CI 在 Node.js 26 上检查运行时依赖漏洞（`npm run audit`）、运行类型检查、测试与构建，并在 `debian:trixie` 容器中实际运行安装脚本（含升级与回滚目录检查）。CI 中的 Actions 固定到具体提交，由 Dependabot 每周提交更新。
 
 ## 许可
 

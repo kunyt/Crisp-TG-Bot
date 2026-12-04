@@ -8,9 +8,31 @@ import {
   type EventName,
   type EventsMap,
 } from "crisp-api";
+import { ConfigError } from "./config.js";
 import { createLogger, describeError } from "./logger.js";
 
 const log = createLogger("crisp");
+
+/** HTTP statuses that mean "try again later" and are safe to retry (the request was not processed). */
+const RETRY_STATUSES = new Set([429, 503]);
+const RETRY_DELAYS_MS = [1000, 3000, 8000];
+
+const statusOf = (err: unknown) =>
+  err && typeof err === "object" && "code" in err && typeof err.code === "number" ? err.code : undefined;
+
+/** Run a Crisp REST call, retrying a few times when Crisp is rate limiting or briefly unavailable. */
+export async function withRetry<T>(call: () => Promise<T>, delays = RETRY_DELAYS_MS): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      const status = statusOf(err);
+      if (status === undefined || !RETRY_STATUSES.has(status) || attempt >= delays.length) throw err;
+      log.info(`Crisp answered HTTP ${status}, retrying in ${delays[attempt]! / 1000}s`);
+      await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+    }
+  }
+}
 
 /** What the bridge needs from Crisp; implemented by CrispService and by test fakes. */
 export interface CrispGateway {
@@ -48,9 +70,14 @@ export class CrispService implements CrispGateway {
   /** Fail fast when the plugin credentials or website id are wrong. */
   async verify(): Promise<void> {
     try {
-      await this.client.plugin.getConnectAccount();
-      await this.client.website.getWebsite(this.websiteId);
+      await withRetry(() => this.client.plugin.getConnectAccount());
+      await withRetry(() => this.client.website.getWebsite(this.websiteId));
     } catch (err) {
+      const status = statusOf(err);
+      // Wrong id/key or website: restarting will not help, so report it as a configuration error.
+      if (status === 401 || status === 403 || status === 404) {
+        throw new ConfigError(`Crisp rejected the plugin credentials or website id: ${describeError(err)}`);
+      }
       throw new Error(`Crisp credential check failed: ${describeError(err)}`);
     }
   }
@@ -59,7 +86,7 @@ export class CrispService implements CrispGateway {
    * Subscribe to RTM events. The SDK resolves the endpoint, authenticates, and re-authenticates
    * after every reconnect on its own. All listeners must be bound in this single call.
    */
-  async listen(handlers: CrispHandlers, onConnect?: () => void): Promise<void> {
+  async listen(handlers: CrispHandlers, onConnect?: () => void, onUnauthorized?: () => void): Promise<void> {
     const bindings = Object.entries(handlers).map(([event, handler]) =>
       this.client.on(event, (data: unknown) => {
         (handler as (d: unknown) => Promise<void>)(data).catch((err: unknown) =>
@@ -69,6 +96,13 @@ export class CrispService implements CrispGateway {
     );
     await Promise.all(bindings);
     const socket = this.client.socket;
+    // The SDK throws from inside this socket event when authentication fails, which would crash
+    // the process and restart it forever. Report it instead so the app can exit cleanly.
+    socket?.removeAllListeners("unauthorized");
+    socket?.on("unauthorized", () => {
+      log.error("Crisp rejected the RTM authentication (plugin key revoked or plugin uninstalled?)");
+      onUnauthorized?.();
+    });
     socket?.on("connect", () => {
       log.info("Crisp RTM connected");
       onConnect?.();
@@ -91,10 +125,8 @@ export class CrispService implements CrispGateway {
   // ------------------------------------------------------------------ REST
 
   private async send(sessionId: string, message: Record<string, unknown>): Promise<number | undefined> {
-    const data = (await this.client.website.sendMessageInConversation(
-      this.websiteId,
-      sessionId,
-      message as never,
+    const data = (await withRetry(() =>
+      this.client.website.sendMessageInConversation(this.websiteId, sessionId, message as never),
     )) as { fingerprint?: number } | undefined;
     return data?.fingerprint;
   }
@@ -108,27 +140,33 @@ export class CrispService implements CrispGateway {
   }
 
   async markRead(sessionId: string, fingerprints: number[]): Promise<void> {
-    await this.client.website.markMessagesReadInConversation(this.websiteId, sessionId, {
-      from: "user",
-      origin: "chat",
-      fingerprints,
-    });
+    await withRetry(() =>
+      this.client.website.markMessagesReadInConversation(this.websiteId, sessionId, {
+        from: "user",
+        origin: "chat",
+        fingerprints,
+      }),
+    );
   }
 
   getMeta(sessionId: string): Promise<ConversationMeta> {
-    return this.client.website.getConversationMetas(this.websiteId, sessionId);
+    return withRetry(() => this.client.website.getConversationMetas(this.websiteId, sessionId));
   }
 
   async setState(sessionId: string, state: ConversationState): Promise<void> {
-    await this.client.website.changeConversationState(this.websiteId, sessionId, state);
+    await withRetry(() => this.client.website.changeConversationState(this.websiteId, sessionId, state));
   }
 
   listRecentConversations(page: number): Promise<Conversation[]> {
-    return this.client.website.listConversations(this.websiteId, page, { order_date_updated: 1, per_page: 20 });
+    return withRetry(() =>
+      this.client.website.listConversations(this.websiteId, page, { order_date_updated: 1, per_page: 20 }),
+    );
   }
 
   getMessagesAfter(sessionId: string, timestampAfter: number): Promise<ConversationMessage[]> {
-    return this.client.website.getMessagesInConversation(this.websiteId, sessionId, undefined, timestampAfter);
+    return withRetry(() =>
+      this.client.website.getMessagesInConversation(this.websiteId, sessionId, undefined, timestampAfter),
+    );
   }
 }
 

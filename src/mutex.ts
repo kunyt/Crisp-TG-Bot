@@ -5,6 +5,11 @@
 export class KeyedMutex {
   private tails = new Map<string, Promise<void>>();
 
+  /** Resolves when all work queued so far has finished (used on shutdown). */
+  async idle(): Promise<void> {
+    while (this.tails.size) await Promise.all(this.tails.values());
+  }
+
   async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.tails.get(key) ?? Promise.resolve();
     let release!: () => void;

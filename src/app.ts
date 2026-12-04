@@ -14,7 +14,7 @@ import { type Config, ConfigError, aiEnabled, databasePath, imagesEnabled } from
 import { type CrispHandlers, CrispService } from "./crisp.js";
 import { EasyImagesUploader } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
-import { SessionStore } from "./store.js";
+import { SchemaVersionError, SessionStore } from "./store.js";
 import { registerHandlers, updateKey } from "./telegram.js";
 
 const log = createLogger("app");
@@ -42,9 +42,13 @@ const RETRY_INTERVAL_MS = 5 * 60_000;
 const CHECKPOINT_INTERVAL_MS = 60_000;
 /** Delivery records are kept this long to dedupe replays. */
 const FORWARDED_RETENTION_DAYS = 7;
+/** Daily database backups kept in <dataDir>/backups. */
+const BACKUPS_KEPT = 7;
 
 export function createApp(cfg: Config, opts: AppOptions = {}): App {
-  const bot = new Bot(cfg.bot.token);
+  // getUpdates long-polls for 30s; anything slower than a minute is treated as failed
+  // (grammY's default of 500s could hold a conversation's lock for minutes).
+  const bot = new Bot(cfg.bot.token, { client: { timeoutSeconds: 60 } });
   bot.api.config.use(autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 30 }));
   bot.api.config.use(apiThrottler());
   // Installed last = outermost: counts calls before the throttler queues them.
@@ -54,6 +58,7 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
   let store: SessionStore | undefined;
   const timers: NodeJS.Timeout[] = [];
   let runner: RunnerHandle | undefined;
+  let activeBridge: Bridge | undefined;
 
   async function start(): Promise<void> {
     await crisp.verify();
@@ -66,8 +71,14 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
     }
     log.info(`Logged in to Telegram as @${bot.botInfo.username}`);
 
-    store = new SessionStore(databasePath(cfg));
-    log.info(`Session store ready at ${databasePath(cfg)} (${store.count()} conversations)`);
+    try {
+      store = new SessionStore(databasePath(cfg));
+    } catch (err) {
+      // Restarting cannot fix a database from a newer release: stop with the config exit code.
+      if (err instanceof SchemaVersionError) throw new ConfigError(err.message);
+      throw err;
+    }
+    log.info(`Session store ready at ${databasePath(cfg)} (schema ${store.schemaVersion}, ${store.count()} conversations)`);
     const legacyPickle = path.join(cfg.app.dataDir, "bot_persistence.pickle");
     if (store.count() === 0 && (existsSync(legacyPickle) || existsSync("bot_persistence.pickle"))) {
       log.warn("Found bot_persistence.pickle from the old Python bot. It cannot be imported: existing visitors will get new topics on their next message.");
@@ -75,6 +86,9 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
 
     const ai = aiEnabled(cfg) ? new AIResponder(cfg.openai) : undefined;
     const uploader = imagesEnabled(cfg) ? new EasyImagesUploader(cfg.easyimages.apiUrl!, cfg.easyimages.apiToken!) : undefined;
+    if (uploader && cfg.easyimages.apiUrl!.toLowerCase().startsWith("http://")) {
+      log.warn("easyimages.apiUrl uses plain http: the API token and images travel unencrypted; prefer https");
+    }
     const autoreply = new AutoReplier(cfg.autoreply.rules, cfg.autoreply.cooldownSeconds);
     log.info(
       `Features: AI=${Boolean(ai)} (model ${cfg.openai.model}, default ${cfg.openai.defaultEnabled ? "on" : "off"}), ` +
@@ -91,6 +105,7 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
       uploader,
       isConnected: () => crisp.connected,
     });
+    activeBridge = bridge;
     const access = new AccessControl(bot.api, cfg.bot.groupId, cfg.bot);
     log.info(`Operators: ${access.describe()}; AI answers: ${cfg.openai.mode === "draft" ? "drafts for approval" : "sent automatically"}`);
     // Updates of one topic run in order, different topics in parallel.
@@ -104,7 +119,11 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
     };
     for (const event of PROFILE_EVENTS) handlers[event] = bridge.onSessionUpdated;
     // After every (re)connect, forward visitor messages sent while the socket was down.
-    await crisp.listen(handlers, () => void bridge.catchUp());
+    await crisp.listen(
+      handlers,
+      () => void bridge.catchUp(),
+      () => opts.onFatal?.(new ConfigError("Crisp rejected the plugin credentials (RTM authentication failed)")),
+    );
 
     timers.push(
       setInterval(() => bridge.checkpoint(), CHECKPOINT_INTERVAL_MS),
@@ -116,6 +135,13 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
       const cutoff = Date.now() / 1000 - FORWARDED_RETENTION_DAYS * 86400;
       const pruned = (store?.pruneForwarded(cutoff) ?? 0) + (store?.pruneDrafts(cutoff) ?? 0);
       if (pruned) log.debug(`Pruned ${pruned} old delivery records and AI drafts`);
+      try {
+        // Once a day is enough; the file name carries the date, so later runs that day overwrite it.
+        const file = store?.backup(path.join(cfg.app.dataDir, "backups"), BACKUPS_KEPT);
+        if (file) log.debug(`Database backed up to ${file}`);
+      } catch (err) {
+        log.warn(`Database backup failed: ${describeError(err)}`);
+      }
       if (cfg.app.sessionExpireDays > 0) {
         void bridge.expireIdleSessions(cfg.app.sessionExpireDays).catch((err: unknown) => log.error("Expiry failed", err));
       }
@@ -129,7 +155,7 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
 
     // Pending updates are kept (no drop) so replies sent while the bot restarted are not lost.
     await bot.api.deleteWebhook({ drop_pending_updates: false });
-    runner = run(bot, { runner: { fetch: { allowed_updates: ["message", "callback_query"] }, silent: true } });
+    runner = run(bot, { runner: { fetch: { allowed_updates: ["message", "edited_message", "callback_query"] }, silent: true } });
     log.info("Telegram polling started");
     // The runner task only settles when polling ends: by stop(), or on a fatal error such as a
     // revoked token (401) or a second instance polling the same bot (409). Without polling the
@@ -149,8 +175,10 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
   async function stop(): Promise<void> {
     stopping = true;
     for (const timer of timers) clearInterval(timer);
+    // Stop taking new work, let what is in flight finish, then close the database.
     if (runner?.isRunning()) await runner.stop();
     crisp.close();
+    if (activeBridge && !(await activeBridge.idle(10_000))) log.warn("Stopped while some messages were still being sent");
     store?.close();
   }
 

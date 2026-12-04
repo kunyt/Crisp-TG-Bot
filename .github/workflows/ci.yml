@@ -6,16 +6,25 @@ on:
   push:
     branches: ["main"]
 
+# Read-only token: CI never writes to the repository.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Actions are pinned to commits (tags can be moved); Dependabot keeps them current.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           cache: npm
       - run: npm ci
+      - name: Audit runtime dependencies
+        run: npm run audit
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
@@ -25,7 +34,9 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Run installer (no systemd inside containers)
         run: bash deploy/debian/install.sh --skip-service
       - name: Refuses to start without configuration (exit code 2)
@@ -44,4 +55,3 @@ jobs:
           test "$(stat -c %U /opt/crisp-tg-bot/dist/index.js)" = root
       - name: Unit tests with the installed Node.js
         run: npm ci --no-audit --no-fund && npm test
-

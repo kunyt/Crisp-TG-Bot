@@ -235,6 +235,14 @@ export function validate(cfg: Config): void {
     if (cfg.openai[name] < 0) problems.push(`openai.${name} must be >= 0`);
   }
   if (cfg.openai.maxInputChars < 1) problems.push("openai.maxInputChars must be >= 1");
+  if (cfg.autoreply.cooldownSeconds < 0) problems.push("autoreply.cooldown must be >= 0");
+  if (cfg.app.sessionExpireDays < 0) problems.push("app.sessionExpireDays must be >= 0 (0 = never)");
+  if (!["debug", "info", "warn", "warning", "error"].includes(cfg.app.logLevel)) {
+    problems.push("app.logLevel must be one of debug, info, warn, error");
+  }
+  if (cfg.easyimages.apiUrl && !/^https?:\/\//i.test(cfg.easyimages.apiUrl)) {
+    problems.push("easyimages.apiUrl must start with http:// or https://");
+  }
   const unknown = cfg.bot.headerFields.filter((f) => !(HEADER_FIELDS as readonly string[]).includes(f));
   if (unknown.length) problems.push(`bot.headerFields: unknown ${unknown.join(", ")} (allowed: ${HEADER_FIELDS.join(", ")})`);
   if (problems.length) throw new ConfigError(`Invalid configuration:\n  - ${problems.join("\n  - ")}`);

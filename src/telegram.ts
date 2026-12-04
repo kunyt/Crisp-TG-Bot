@@ -6,6 +6,7 @@ import { AI_CALLBACK_PREFIX, type Bridge, DRAFT_CALLBACK_PREFIX } from "./bridge
 import { esc, HELP_TEXT } from "./formatting.js";
 import type { Bytes } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
+import { toCrispMarkdown } from "./markdown.js";
 import type { Session } from "./store.js";
 
 const log = createLogger("telegram");
@@ -86,8 +87,7 @@ export function registerHandlers(bot: Bot, bridge: Bridge, access: AccessControl
   group.command("info", async (ctx) => {
     const session = await commandSession(ctx);
     if (!session) return;
-    session.headerMessageId = null; // post a fresh header at the bottom of the topic
-    await bridge.refreshHeader(session);
+    await bridge.repostHeader(session); // fresh header at the bottom of the topic, old one unpinned
   });
 
   group.command("close", async (ctx) => {
@@ -124,13 +124,13 @@ export function registerHandlers(bot: Bot, bridge: Bridge, access: AccessControl
     try {
       const imageDoc = msg.document?.mime_type?.startsWith("image/") ? msg.document : undefined;
       if (msg.text) {
-        await bridge.operatorText(session, msg.text, name);
+        await bridge.operatorText(session, toCrispMarkdown(msg.text, msg.entities), name);
       } else if (msg.photo || imageDoc) {
         const source = msg.photo ? msg.photo[msg.photo.length - 1]! : imageDoc!;
         const filename = imageDoc?.file_name ?? `${source.file_unique_id}.jpg`;
         const mime = imageDoc?.mime_type ?? "image/jpeg";
         await bridge.operatorImage(session, await downloadFile(source.file_id), filename, mime, name);
-        if (msg.caption) await bridge.operatorText(session, msg.caption, name);
+        if (msg.caption) await bridge.operatorText(session, toCrispMarkdown(msg.caption, msg.caption_entities), name);
       } else {
         await ctx.reply("⚠️ 暂不支持转发此类消息，请发送文字或图片。");
         return;
@@ -141,6 +141,13 @@ export function registerHandlers(bot: Bot, bridge: Bridge, access: AccessControl
       return;
     }
     await ctx.react("👌").catch((err: unknown) => log.debug(`Could not react: ${describeError(err)}`));
+  });
+
+  // Crisp messages cannot be edited from here: say so instead of letting the operator believe it.
+  group.on("edited_message", async (ctx) => {
+    const msg = ctx.editedMessage;
+    if (!msg.is_topic_message || !topicSession(msg) || !(await allowed(msg))) return;
+    await notice(ctx, `edit:${msg.message_id}`, "✏️ 修改不会同步给访客：访客看到的仍是原消息，如需更正请再发一条。");
   });
 
   bot.on("callback_query:data", async (ctx) => {

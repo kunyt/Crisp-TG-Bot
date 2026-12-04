@@ -221,3 +221,73 @@ describe("AccessControl (M2)", () => {
     expect(await open.allowed({ userId: 12345 })).toBe(true);
   });
 });
+
+describe("toCrispMarkdown (L6)", () => {
+  it("converts Telegram formatting to Crisp Markdown", async () => {
+    const { toCrispMarkdown } = await import("../src/markdown.js");
+    const text = "Hi bold and link, run npm ci";
+    expect(
+      toCrispMarkdown(text, [
+        { type: "bold", offset: 3, length: 5 }, // "bold " (trailing space is moved out)
+        { type: "text_link", offset: 12, length: 4, url: "https://x.example/a" },
+        { type: "code", offset: 22, length: 6 },
+      ]),
+    ).toBe("Hi **bold** and [link](https://x.example/a), run `npm ci`");
+  });
+
+  it("nests entities and leaves unsupported ones as plain text", async () => {
+    const { toCrispMarkdown } = await import("../src/markdown.js");
+    expect(
+      toCrispMarkdown("abc", [
+        { type: "bold", offset: 0, length: 3 },
+        { type: "italic", offset: 0, length: 3 },
+        { type: "underline", offset: 1, length: 1 },
+      ]),
+    ).toBe("***abc***");
+    expect(toCrispMarkdown("x = 1", [{ type: "pre", offset: 0, length: 5, language: "js" }])).toBe("```js\nx = 1\n```");
+    expect(toCrispMarkdown("plain")).toBe("plain");
+  });
+});
+
+describe("SessionStore schema and backups (L9)", () => {
+  it("records the schema version and refuses a newer database", async () => {
+    const { SessionStore, SCHEMA_VERSION, SchemaVersionError } = await import("../src/store.js");
+    const { DatabaseSync } = await import("node:sqlite");
+    const dir = mkdtempSync(path.join(tmpdir(), "db-"));
+    const file = path.join(dir, "s.sqlite3");
+    const store = new SessionStore(file);
+    expect(store.schemaVersion).toBe(SCHEMA_VERSION);
+    store.close();
+
+    const raw = new DatabaseSync(file);
+    raw.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+    raw.close();
+    expect(() => new SessionStore(file)).toThrow(SchemaVersionError);
+  });
+
+  it("writes consistent daily backups and keeps only the newest", async () => {
+    const { SessionStore, newSession } = await import("../src/store.js");
+    const { existsSync, readdirSync } = await import("node:fs");
+    const dir = mkdtempSync(path.join(tmpdir(), "bk-"));
+    const store = new SessionStore(path.join(dir, "s.sqlite3"));
+    store.save(newSession("s1", 5));
+    const backups = path.join(dir, "backups");
+    for (let day = 1; day <= 4; day++) store.backup(backups, 2, new Date(`2026-12-0${day}T12:00:00Z`));
+    store.backup(backups, 2, new Date("2026-12-04T18:00:00Z")); // same day again: overwritten
+    expect(readdirSync(backups).sort()).toEqual(["sessions-2026-12-03.sqlite3", "sessions-2026-12-04.sqlite3"]);
+    const copy = new SessionStore(path.join(backups, "sessions-2026-12-04.sqlite3"));
+    expect(copy.get("s1")?.topicId).toBe(5);
+    copy.close();
+    store.close();
+    expect(existsSync(path.join(backups, "sessions-2026-12-01.sqlite3"))).toBe(false);
+  });
+});
+
+describe("config numbers (L8)", () => {
+  it("rejects negative and malformed values", () => {
+    expect(() => loadConfig(undefined, { ...BASE_ENV, AUTOREPLY_COOLDOWN: "-1" })).toThrow(/cooldown/);
+    expect(() => loadConfig(undefined, { ...BASE_ENV, SESSION_EXPIRE_DAYS: "x" })).toThrow(/sessionExpireDays/);
+    expect(() => loadConfig(undefined, { ...BASE_ENV, LOG_LEVEL: "loud" })).toThrow(/logLevel/);
+    expect(() => loadConfig(undefined, { ...BASE_ENV, EASYIMAGES_API_URL: "ftp://x" })).toThrow(/apiUrl/);
+  });
+});

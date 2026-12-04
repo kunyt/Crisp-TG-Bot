@@ -83,6 +83,20 @@ describe("Telegram handlers", () => {
     expect(calls.find((c) => c.method === "editMessageText")?.payload.text).toContain("已由 u1 确认发送");
   });
 
+  it("sends Telegram formatting as Markdown and warns about edits (L5, L6)", async () => {
+    const { bot, bridge, crisp, store, message, replies } = setup();
+    await bridge.onVisitorMessage(visitor("hi"));
+    const topic = store.get("session_abc")!.topicId;
+    const update = message(1, "see docs", topic);
+    (update.message as { entities?: unknown }).entities = [{ type: "text_link", offset: 4, length: 4, url: "https://d.example" }];
+    await bot.handleUpdate(update);
+    expect(crisp.sent.at(-1)?.[1]).toBe("see [docs](https://d.example)");
+
+    const edited = message(1, "see the docs", topic);
+    await bot.handleUpdate({ update_id: 500, edited_message: { ...edited.message!, edit_date: 1 } } as Update);
+    expect(replies().at(-1)).toContain("修改不会同步给访客");
+  });
+
   it("keys updates by topic so different conversations run in parallel (M3)", () => {
     const ctx = (thread?: number) =>
       ({ message: { chat: { id: GROUP }, message_thread_id: thread, is_topic_message: thread !== undefined } }) as never;

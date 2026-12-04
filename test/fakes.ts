@@ -61,7 +61,14 @@ export class FakeTelegram {
   async noop() {
     return true as const;
   }
-  pinChatMessage = this.noop;
+  async pinChatMessage(_chat: number, messageId: number) {
+    this.calls.push(["pinChatMessage", messageId]);
+    return true as const;
+  }
+  async unpinChatMessage(_chat: number, messageId: number) {
+    this.calls.push(["unpinChatMessage", messageId]);
+    return true as const;
+  }
   editForumTopic = this.noop;
   reopenForumTopic = this.noop;
   editMessageText = this.noop;
@@ -138,7 +145,6 @@ export function makeBridge(
     autoreply: new AutoReplier(opts.rules ?? {}, 600),
     isConnected: opts.connected,
   });
-  bridge.echoGraceMs = 0;
   bridge.refreshDelayMs = 0;
   return { bridge, telegram, crisp, ai, store: bridge.store };
 }

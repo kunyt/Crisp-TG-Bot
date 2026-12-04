@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CrispService } from "../src/crisp.js";
+import { ConfigError } from "../src/config.js";
+import { CrispService, withRetry } from "../src/crisp.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -19,6 +20,35 @@ describe("CrispService (official SDK)", () => {
 
   it("reports credential problems clearly", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: true, reason: "error", data: { message: "not_allowed" } }), { status: 403 })));
-    await expect(new CrispService("i", "k", "w").verify()).rejects.toThrow(/Crisp credential check failed.*403/);
+    const err = await new CrispService("i", "k", "w").verify().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConfigError); // exit code 2: restarting cannot fix it
+    expect(String(err)).toMatch(/rejected.*403/);
+  });
+
+  it("retries 429 and 503 but not other errors (L2)", async () => {
+    let calls = 0;
+    const flaky = async () => {
+      calls++;
+      if (calls < 3) throw { reason: "error", code: calls === 1 ? 429 : 503 };
+      return "ok";
+    };
+    expect(await withRetry(flaky, [0, 0, 0])).toBe("ok");
+    expect(calls).toBe(3);
+
+    calls = 0;
+    const broken = async () => {
+      calls++;
+      throw { reason: "error", code: 400 };
+    };
+    await expect(withRetry(broken, [0, 0, 0])).rejects.toMatchObject({ code: 400 });
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const down = async () => {
+      calls++;
+      throw { reason: "error", code: 503 };
+    };
+    await expect(withRetry(down, [0, 0])).rejects.toMatchObject({ code: 503 });
+    expect(calls).toBe(3); // first try + 2 retries
   });
 });

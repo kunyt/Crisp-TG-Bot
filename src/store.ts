@@ -1,7 +1,7 @@
 /**
  * SQLite mapping between Crisp conversations and Telegram topics (built-in node:sqlite).
  */
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -46,6 +46,13 @@ CREATE TABLE IF NOT EXISTS drafts (
 );
 `;
 
+/** Version of SCHEMA, stored in `PRAGMA user_version`. Bump it and add a migration on changes. */
+export const SCHEMA_VERSION = 1;
+
+export class SchemaVersionError extends Error {
+  override name = "SchemaVersionError";
+}
+
 const COLUMNS = {
   sessionId: "session_id",
   topicId: "topic_id",
@@ -83,7 +90,44 @@ export class SessionStore {
     if (file !== ":memory:") mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec("PRAGMA journal_mode=WAL");
+    this.migrate();
+  }
+
+  private migrate(): void {
+    const version = Number((this.db.prepare("PRAGMA user_version").get() as Row).user_version);
+    if (version > SCHEMA_VERSION) {
+      // E.g. after rolling back to an older release: refuse rather than corrupt newer data.
+      throw new SchemaVersionError(
+        `the database was written by a newer version of this bot (schema ${version}, this version knows ${SCHEMA_VERSION}); ` +
+          "upgrade the bot or restore a backup",
+      );
+    }
+    // Version 0 = created before versioning; every statement in SCHEMA is idempotent.
     this.db.exec(SCHEMA);
+    // Future migrations: if (version < 2) { ... }
+    if (version !== SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  }
+
+  get schemaVersion(): number {
+    return Number((this.db.prepare("PRAGMA user_version").get() as Row).user_version);
+  }
+
+  /**
+   * Write a consistent copy of the database (safe while it is in use, unlike copying the file in
+   * WAL mode) into `dir` as sessions-YYYY-MM-DD.sqlite3, keeping the newest `keep` copies.
+   */
+  backup(dir: string, keep = 7, date = new Date()): string {
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `sessions-${date.toISOString().slice(0, 10)}.sqlite3`);
+    if (existsSync(file)) rmSync(file); // VACUUM INTO refuses to overwrite
+    this.db.prepare("VACUUM INTO ?").run(file);
+    const old = readdirSync(dir)
+      .filter((name) => /^sessions-\d{4}-\d{2}-\d{2}\.sqlite3$/.test(name))
+      .sort()
+      .reverse()
+      .slice(keep);
+    for (const name of old) rmSync(path.join(dir, name));
+    return file;
   }
 
   close(): void {

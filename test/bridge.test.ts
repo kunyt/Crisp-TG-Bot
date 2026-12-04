@@ -232,3 +232,43 @@ describe("AI review (M5) and safe links (M1)", () => {
     expect(telegram.texts().at(-1)).not.toContain("<a ");
   });
 });
+
+describe("Low-severity fixes", () => {
+  it("does not mirror its own reply even when Crisp answers slowly (L1)", async () => {
+    const { bridge, crisp, telegram, store } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    let respond!: (fp: number) => void;
+    crisp.sendText = (() => new Promise<number>((resolve) => (respond = resolve))) as never;
+    const sending = bridge.operatorText(store.get("session_abc")!, "slow reply", "Bob");
+    const before = telegram.calls.length;
+    // The RTM echo arrives before the HTTP response that carries the fingerprint.
+    const echo = bridge.onOperatorMessage({
+      website_id: WEBSITE, session_id: "session_abc", from: "operator", origin: "chat", type: "text",
+      content: "slow reply", fingerprint: 777, timestamp: 0, user: { nickname: "人工客服" },
+    } as never);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    respond(777);
+    await Promise.all([sending, echo]);
+    expect(telegram.calls.length).toBe(before);
+  });
+
+  it("unpins the old header when /info posts a new one (L7)", async () => {
+    const { bridge, telegram, store } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    const old = store.get("session_abc")!.headerMessageId!;
+    await bridge.repostHeader(store.get("session_abc")!);
+    expect(store.get("session_abc")!.headerMessageId).not.toBe(old);
+    expect(telegram.calls).toContainEqual(["unpinChatMessage", old]);
+  });
+
+  it("waits for in-flight work before shutdown (L10)", async () => {
+    const { bridge, crisp, store } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    let respond!: (fp: number) => void;
+    crisp.sendText = (() => new Promise<number>((resolve) => (respond = resolve))) as never;
+    void bridge.operatorText(store.get("session_abc")!, "reply", "Bob");
+    expect(await bridge.idle(30)).toBe(false); // still sending
+    respond(1);
+    expect(await bridge.idle(1000)).toBe(true);
+  });
+});
