@@ -44,7 +44,8 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 log "Installing system packages"
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends ca-certificates curl xz-utils >/dev/null
+# libatomic1: required by the official Node.js Linux binaries, missing on minimal Debian installs.
+apt-get install -y -qq --no-install-recommends ca-certificates curl xz-utils libatomic1 >/dev/null
 
 install -d -m 0755 "$APP_DIR"
 
@@ -73,7 +74,9 @@ install_nodejs() {
   tar -xJf "$tmp/$file" -C /usr/local/lib/nodejs --strip-components=1
   for bin in node npm npx; do ln -sf "/usr/local/lib/nodejs/bin/$bin" "/usr/local/bin/$bin"; done
   rm -rf "$tmp"
-  log "Installed Node.js $(/usr/local/bin/node --version)"
+  local version
+  version="$(/usr/local/bin/node --version)" || die "the installed Node.js binary does not run (see the error above)"
+  log "Installed Node.js $version"
 }
 
 install_nodejs
