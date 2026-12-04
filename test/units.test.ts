@@ -134,3 +134,17 @@ describe("KeyedMutex", () => {
     expect(order).toEqual(["b1", "a1", "a2"]);
   });
 });
+
+describe("SessionStore delivery records", () => {
+  it("tracks forwarded fingerprints and prunes old ones", async () => {
+    const { SessionStore } = await import("../src/store.js");
+    const store = new SessionStore(":memory:");
+    store.markForwarded("s", [1, 2, 2]);
+    expect(store.wasForwarded("s", 2)).toBe(true);
+    expect(store.wasForwarded("other", 2)).toBe(false);
+    expect(store.pruneForwarded(Date.now() / 1000 + 1)).toBe(2);
+    expect(store.wasForwarded("s", 1)).toBe(false);
+    store.setMeta("k", "v");
+    expect(store.getMeta("k")).toBe("v");
+  });
+});

@@ -1,3 +1,4 @@
+import type { Conversation, ConversationMessage } from "crisp-api";
 import { GrammyError } from "grammy";
 import { AutoReplier } from "../src/autoreply.js";
 import type { AIResponderLike } from "../src/ai.js";
@@ -25,6 +26,8 @@ type Call = [method: string, ...args: unknown[]];
 export class FakeTelegram {
   calls: Call[] = [];
   deletedTopics = new Set<number>();
+  /** Number of upcoming sendMessage calls that fail with a network error. */
+  failSends = 0;
   private nextId = 100;
 
   async createForumTopic(_chat: number, name: string) {
@@ -33,6 +36,10 @@ export class FakeTelegram {
   }
   async sendMessage(_chat: number, text: string, other: { message_thread_id?: number } = {}) {
     if (this.deletedTopics.has(other.message_thread_id!)) throw badRequest("message thread not found");
+    if (this.failSends > 0) {
+      this.failSends--;
+      throw new Error("network down");
+    }
     this.calls.push(["sendMessage", other.message_thread_id, text]);
     return { message_id: this.nextId++ };
   }
@@ -66,6 +73,11 @@ export class FakeTelegram {
 export class FakeCrisp implements CrispGateway {
   sent: [sessionId: string, content: unknown, nickname: string][] = [];
   states: [string, string][] = [];
+  read: [sessionId: string, fingerprints: number[]][] = [];
+  /** Returned by listRecentConversations, newest first. */
+  conversations: Partial<Conversation>[] = [];
+  /** Message history per conversation, returned by getMessagesAfter. */
+  history = new Map<string, Partial<ConversationMessage>[]>();
   private fp = 1;
 
   async sendText(sessionId: string, text: string, nickname: string) {
@@ -76,7 +88,15 @@ export class FakeCrisp implements CrispGateway {
     this.sent.push([sessionId, ["file", url], nickname]);
     return this.fp++;
   }
-  async markRead() {}
+  async markRead(sessionId: string, fingerprints: number[]) {
+    this.read.push([sessionId, fingerprints]);
+  }
+  async listRecentConversations(page: number) {
+    return (page === 1 ? this.conversations : []) as Conversation[];
+  }
+  async getMessagesAfter(sessionId: string, after: number) {
+    return (this.history.get(sessionId) ?? []).filter((m) => (m.timestamp ?? 0) > after) as ConversationMessage[];
+  }
   async getMeta() {
     return { email: "a@b.c", data: { Plan: "<Pro>" } };
   }
@@ -96,7 +116,9 @@ export class FakeAI implements AIResponderLike {
   }
 }
 
-export function makeBridge(opts: { env?: Record<string, string>; ai?: boolean; rules?: Record<string, string> } = {}) {
+export function makeBridge(
+  opts: { env?: Record<string, string>; ai?: boolean; rules?: Record<string, string>; connected?: () => boolean } = {},
+) {
   const cfg = loadConfig(undefined, { ...BASE_ENV, ...opts.env });
   const telegram = new FakeTelegram();
   const crisp = new FakeCrisp();
@@ -107,14 +129,20 @@ export function makeBridge(opts: { env?: Record<string, string>; ai?: boolean; r
     telegram: telegram as unknown as TelegramApi,
     ai: opts.ai ? new FakeAI() : undefined,
     autoreply: new AutoReplier(opts.rules ?? {}, 600),
+    isConnected: opts.connected,
   });
   bridge.echoGraceMs = 0;
   bridge.refreshDelayMs = 0;
   return { bridge, telegram, crisp, store: bridge.store };
 }
 
+let visitorFingerprint = 10_000;
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function visitor(content: unknown, opts: { session?: string; type?: string; nickname?: string; fp?: number } = {}): any {
+export function visitor(
+  content: unknown,
+  opts: { session?: string; type?: string; nickname?: string; fp?: number; ts?: number } = {},
+): any {
   return {
     website_id: WEBSITE,
     session_id: opts.session ?? "session_abc",
@@ -122,8 +150,8 @@ export function visitor(content: unknown, opts: { session?: string; type?: strin
     from: "user",
     origin: "chat",
     content,
-    fingerprint: opts.fp ?? 1,
-    timestamp: 0,
+    fingerprint: opts.fp ?? visitorFingerprint++,
+    timestamp: opts.ts ?? 0,
     user: { nickname: opts.nickname ?? "Alice" },
   };
 }

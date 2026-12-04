@@ -5,7 +5,7 @@ import type { AIResponderLike } from "./ai.js";
 import type { AutoReplier } from "./autoreply.js";
 import type { Config } from "./config.js";
 import type { CrispGateway } from "./crisp.js";
-import { TG_CAPTION_LIMIT, esc, renderHeader, splitHtml, topicName } from "./formatting.js";
+import { TG_CAPTION_LIMIT, esc, formatTimestamp, renderHeader, splitHtml, topicName } from "./formatting.js";
 import { type Bytes, ImageUploadError, type ImageUploader } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
 import { KeyedMutex } from "./mutex.js";
@@ -44,6 +44,32 @@ export type TelegramApi = Pick<
 type MediaKind = "photo" | "document" | "animation" | "audio";
 type Incoming = { website_id: string; session_id: string };
 
+/** A visitor message, from RTM (`message:send`) or replayed from the conversation history. */
+export interface VisitorMessage {
+  website_id: string;
+  session_id: string;
+  type?: string;
+  from?: string;
+  content?: unknown;
+  fingerprint?: number;
+  timestamp?: number;
+  user?: { nickname?: string };
+}
+
+type InboxItem = { msg: VisitorMessage; replayed: boolean; resolve: () => void };
+
+const isText = (msg: VisitorMessage) => (msg.type ?? "text") === "text" && typeof msg.content === "string";
+
+/** Meta key: time (ms) up to which every visitor message is known to have reached Telegram. */
+const MARKER_KEY = "visitor_delivered_until_ms";
+/** Re-check this much before the marker, to cover events that were in flight. */
+const CATCH_UP_OVERLAP_MS = 10 * 60_000;
+/** Never replay further back than this. */
+const CATCH_UP_MAX_WINDOW_MS = 3 * 86_400_000;
+const CATCH_UP_MAX_PAGES = 10;
+/** Replayed messages older than this get no automatic answer. */
+const REPLAY_ANSWER_MAX_AGE_MS = 10 * 60_000;
+
 /** Lower-cased Telegram error description, or undefined for non-Telegram errors. */
 const tgError = (err: unknown) => (err instanceof GrammyError ? err.description.toLowerCase() : undefined);
 const THREAD_GONE = ["thread not found", "topic_deleted", "topic_id_invalid"];
@@ -56,6 +82,8 @@ export interface BridgeDeps {
   ai?: AIResponderLike;
   autoreply?: AutoReplier;
   uploader?: ImageUploader;
+  /** Whether the Crisp RTM socket is connected; defaults to always connected. */
+  isConnected?: () => boolean;
 }
 
 export class Bridge {
@@ -71,6 +99,12 @@ export class Bridge {
   private readonly mutex = new KeyedMutex();
   private readonly ownFingerprints = new Set<number>();
   private readonly pendingRefresh = new Set<string>();
+  private readonly isConnected: () => boolean;
+  private readonly inbox = new Map<string, InboxItem[]>();
+  private pendingVisitorItems = 0;
+  private deliveryFailed = false;
+  private catchUpRunning = false;
+  private catchUpAgain = false;
 
   /** Wait before checking whether an operator echo is ours: RTM can beat the HTTP response. */
   echoGraceMs = 2000;
@@ -86,6 +120,7 @@ export class Bridge {
     this.uploader = deps.uploader;
     this.groupId = deps.cfg.bot.groupId;
     this.websiteId = deps.cfg.crisp.website;
+    this.isConnected = deps.isConnected ?? (() => true);
   }
 
   // ================================================================ helpers
@@ -270,24 +305,212 @@ export class Bridge {
   // ================================================================ Crisp -> Telegram
 
   /** RTM `message:send`: a visitor wrote something. */
-  onVisitorMessage = (data: EventsMessageSend): Promise<void> => {
-    if (!this.ours(data) || (data.from ?? "user") !== "user") return Promise.resolve();
-    const sessionId = data.session_id;
-    // Lock is taken synchronously so per-conversation order equals arrival order.
-    return this.mutex.run(sessionId, async () => {
-      const session = await this.ensureSession(sessionId, data.user?.nickname);
-      if (!session) return;
-      this.store.touch(sessionId);
-      if (data.fingerprint !== undefined) {
-        await this.crisp
-          .markRead(sessionId, [data.fingerprint])
-          .catch((err: unknown) => log.debug(`markRead failed: ${describeError(err)}`));
+  onVisitorMessage = (data: EventsMessageSend): Promise<void> => this.enqueueVisitor(data, false);
+
+  /**
+   * Queue a visitor message for its conversation. One drain loop per conversation forwards the
+   * queue in order; messages that arrive while Telegram is rate limiting are merged into the next
+   * send. The returned promise settles once this message has been handled.
+   */
+  private enqueueVisitor(msg: VisitorMessage, replayed: boolean): Promise<void> {
+    if (!this.ours(msg) || (msg.from ?? "user") !== "user") return Promise.resolve();
+    const sessionId = msg.session_id;
+    return new Promise<void>((resolve) => {
+      this.pendingVisitorItems++;
+      const item: InboxItem = { msg, replayed, resolve };
+      const queue = this.inbox.get(sessionId);
+      if (queue) {
+        queue.push(item); // a drain loop is already running for this conversation
+        return;
       }
-      const kind = data.type ?? "text";
-      await this.postContent(session, kind, data.content);
-      if (kind === "text" && typeof data.content === "string") await this.autoAnswer(session, data.content);
+      this.inbox.set(sessionId, [item]);
+      void this.drainInbox(sessionId);
     });
-  };
+  }
+
+  private async drainInbox(sessionId: string): Promise<void> {
+    await this.mutex.run(sessionId, async () => {
+      for (;;) {
+        const batch = this.inbox.get(sessionId) ?? [];
+        if (batch.length === 0) {
+          this.inbox.delete(sessionId);
+          return;
+        }
+        this.inbox.set(sessionId, []);
+        try {
+          await this.deliverVisitorBatch(sessionId, batch);
+        } catch (err) {
+          this.deliveryFailed = true;
+          log.error(`Could not forward visitor messages of ${sessionId}: ${describeError(err)}`);
+        } finally {
+          this.pendingVisitorItems -= batch.length;
+          for (const item of batch) item.resolve();
+        }
+      }
+    });
+    this.advanceMarker();
+  }
+
+  private async deliverVisitorBatch(sessionId: string, batch: InboxItem[]): Promise<void> {
+    const seen = new Set<number>();
+    const items = batch.filter(({ msg }) => {
+      const fp = msg.fingerprint;
+      if (fp === undefined) return true;
+      if (seen.has(fp) || this.store.wasForwarded(sessionId, fp)) return false;
+      seen.add(fp);
+      return true;
+    });
+    if (items.length === 0) return;
+
+    const session = await this.ensureSession(sessionId, items[0]!.msg.user?.nickname);
+    if (!session) throw new Error("could not create a Telegram topic");
+    this.store.touch(sessionId);
+
+    // Consecutive texts go out as one Telegram message; anything else is posted on its own.
+    let texts: InboxItem[] = [];
+    const flushTexts = async () => {
+      if (texts.length === 0) return;
+      const run = texts;
+      texts = [];
+      await this.postText(session, run.map((i) => this.replayLabel(i) + esc(i.msg.content)).join("\n"));
+      await this.markDelivered(sessionId, run);
+    };
+    for (const item of items) {
+      if (isText(item.msg)) {
+        texts.push(item);
+        continue;
+      }
+      await flushTexts();
+      await this.postContent(session, item.msg.type ?? "text", item.msg.content, this.replayLabel(item));
+      await this.markDelivered(sessionId, [item]);
+    }
+    await flushTexts();
+
+    // Answer automatically only for fresh messages, not for old ones replayed after downtime.
+    const now = Date.now();
+    const answerable = items.filter(
+      (i) => isText(i.msg) && (!i.replayed || now - (i.msg.timestamp ?? 0) < REPLAY_ANSWER_MAX_AGE_MS),
+    );
+    if (answerable.length) await this.autoAnswer(session, answerable.map((i) => String(i.msg.content)).join("\n"));
+  }
+
+  private replayLabel(item: InboxItem): string {
+    return item.replayed ? `<i>[补发 ${esc(formatTimestamp(item.msg.timestamp))}]</i> ` : "";
+  }
+
+  /** Record delivery first, then tell Crisp the messages were read (so undelivered ones stay unread). */
+  private async markDelivered(sessionId: string, items: InboxItem[]): Promise<void> {
+    const fingerprints = items.map((i) => i.msg.fingerprint).filter((fp): fp is number => fp !== undefined);
+    if (fingerprints.length === 0) return;
+    this.store.markForwarded(sessionId, fingerprints);
+    await this.crisp
+      .markRead(sessionId, fingerprints)
+      .catch((err: unknown) => log.debug(`markRead failed: ${describeError(err)}`));
+  }
+
+  /**
+   * Move the "everything up to here reached Telegram" marker forward, but only while nothing is
+   * queued, nothing failed, and the RTM socket is connected (so no event can have been missed).
+   */
+  private advanceMarker(): void {
+    if (this.pendingVisitorItems === 0 && !this.deliveryFailed && !this.catchUpRunning && this.isConnected()) {
+      this.store.setMeta(MARKER_KEY, String(Date.now()));
+    }
+  }
+
+  /** Called periodically: records progress while the bridge is idle and connected. */
+  checkpoint(): void {
+    this.advanceMarker();
+  }
+
+  /** True when a delivery failed and a catch-up should retry it. */
+  get needsCatchUp(): boolean {
+    return this.deliveryFailed;
+  }
+
+  /**
+   * Replay visitor messages that never reached Telegram: those sent while the RTM socket was down
+   * (restart, network loss) or whose delivery failed. Run after every (re)connect.
+   */
+  async catchUp(): Promise<number> {
+    if (this.catchUpRunning) {
+      this.catchUpAgain = true;
+      return 0;
+    }
+    this.catchUpRunning = true;
+    let replayed = 0;
+    try {
+      do {
+        this.catchUpAgain = false;
+        replayed += await this.catchUpOnce();
+      } while (this.catchUpAgain);
+    } catch (err) {
+      this.deliveryFailed = true;
+      log.warn(`Catch-up of missed visitor messages failed: ${describeError(err)}`);
+    } finally {
+      this.catchUpRunning = false;
+    }
+    this.advanceMarker();
+    return replayed;
+  }
+
+  private async catchUpOnce(): Promise<number> {
+    const marker = Number(this.store.getMeta(MARKER_KEY) ?? 0);
+    if (!marker) {
+      // First start: nothing was missed yet, start tracking from now.
+      this.store.setMeta(MARKER_KEY, String(Date.now()));
+      return 0;
+    }
+    const since = Math.max(marker - CATCH_UP_OVERLAP_MS, Date.now() - CATCH_UP_MAX_WINDOW_MS);
+
+    // Conversations come newest-updated first; stop once a whole page is older than `since`.
+    const sessionIds: string[] = [];
+    for (let page = 1; page <= CATCH_UP_MAX_PAGES; page++) {
+      const conversations = await this.crisp.listRecentConversations(page);
+      const recent = conversations.filter((c) => (c.updated_at ?? 0) >= since);
+      sessionIds.push(...recent.map((c) => c.session_id));
+      if (conversations.length === 0 || recent.length === 0) break;
+      if (page === CATCH_UP_MAX_PAGES) log.warn(`Catch-up stopped after ${page} pages of conversations`);
+    }
+
+    this.deliveryFailed = false; // failures while replaying set it again
+    const queued: Promise<void>[] = [];
+    for (const sessionId of new Set(sessionIds)) {
+      for (const msg of await this.missedMessages(sessionId, since)) {
+        queued.push(this.enqueueVisitor(msg, true));
+      }
+    }
+    await Promise.all(queued);
+    if (queued.length) log.info(`Replayed ${queued.length} visitor messages that had not reached Telegram`);
+    return queued.length;
+  }
+
+  private async missedMessages(sessionId: string, since: number): Promise<VisitorMessage[]> {
+    const found = new Map<number, VisitorMessage>();
+    let after = since;
+    for (let i = 0; i < 10; i++) {
+      const messages = await this.crisp.getMessagesAfter(sessionId, after);
+      let newest = after;
+      for (const m of messages) {
+        newest = Math.max(newest, m.timestamp ?? 0);
+        if (m.from !== "user" || m.fingerprint === undefined || (m.timestamp ?? 0) < since) continue;
+        if (this.store.wasForwarded(sessionId, m.fingerprint)) continue;
+        found.set(m.fingerprint, {
+          website_id: this.websiteId,
+          session_id: sessionId,
+          type: m.type,
+          from: m.from,
+          content: m.content,
+          fingerprint: m.fingerprint,
+          timestamp: m.timestamp,
+          user: m.user,
+        });
+      }
+      if (messages.length === 0 || newest <= after) break;
+      after = newest;
+    }
+    return [...found.values()].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
+  }
 
   private async autoAnswer(session: Session, text: string): Promise<void> {
     const sid = session.sessionId;

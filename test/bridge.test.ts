@@ -8,7 +8,8 @@ describe("Bridge", () => {
     expect(telegram.calls.filter((c) => c[0] === "createForumTopic")).toEqual([["createForumTopic", "Alice"]]);
     const texts = telegram.texts();
     expect(texts[0]).toContain("Crisp 会话");
-    expect(texts.slice(1)).toEqual(["m0", "m1", "m2", "m3", "m4"]);
+    // Messages that arrive together are merged into one Telegram send, in order.
+    expect(texts.slice(1)).toEqual(["m0\nm1\nm2\nm3\nm4"]);
   });
 
   it("escapes visitor HTML", async () => {
@@ -101,5 +102,80 @@ describe("Bridge", () => {
     store.update("session_abc", { lastActivity: 0 });
     expect(await bridge.expireIdleSessions(30)).toBe(1);
     expect(store.get("session_abc")).toBeUndefined();
+  });
+});
+
+describe("Visitor delivery", () => {
+  it("marks messages read only after they reached Telegram, and retries failed ones", async () => {
+    const { bridge, telegram, crisp, store } = makeBridge();
+    await bridge.catchUp(); // on connect: starts tracking
+    await bridge.onVisitorMessage(visitor("hello", { fp: 1 })); // creates the topic
+    expect(crisp.read).toEqual([["session_abc", [1]]]);
+
+    telegram.failSends = 1;
+    await bridge.onVisitorMessage(visitor("lost?", { fp: 2, ts: Date.now() }));
+    expect(crisp.read).toHaveLength(1); // not marked read
+    expect(store.wasForwarded("session_abc", 2)).toBe(false);
+    expect(bridge.needsCatchUp).toBe(true);
+
+    // The retry finds it in the history and forwards it once.
+    crisp.conversations = [{ session_id: "session_abc", updated_at: Date.now() }];
+    crisp.history.set("session_abc", [
+      { from: "user", type: "text", content: "hello", fingerprint: 1, timestamp: Date.now() - 1000 },
+      { from: "user", type: "text", content: "lost?", fingerprint: 2, timestamp: Date.now() },
+      { from: "operator", type: "text", content: "reply", fingerprint: 3, timestamp: Date.now() },
+    ]);
+    expect(await bridge.catchUp()).toBe(1);
+    expect(telegram.texts().at(-1)).toMatch(/^<i>\[补发 .*\]<\/i> lost\?$/);
+    expect(crisp.read.at(-1)).toEqual(["session_abc", [2]]);
+    expect(bridge.needsCatchUp).toBe(false);
+
+    // A late duplicate RTM event is not forwarded again.
+    const sends = telegram.texts().length;
+    await bridge.onVisitorMessage(visitor("lost?", { fp: 2 }));
+    expect(telegram.texts()).toHaveLength(sends);
+  });
+
+  it("starts tracking on first run without replaying history", async () => {
+    const { bridge, crisp, telegram, store } = makeBridge();
+    crisp.conversations = [{ session_id: "s1", updated_at: Date.now() }];
+    crisp.history.set("s1", [{ from: "user", type: "text", content: "old", fingerprint: 7, timestamp: Date.now() }]);
+    expect(await bridge.catchUp()).toBe(0);
+    expect(telegram.calls).toEqual([]);
+    expect(Number(store.getMeta("visitor_delivered_until_ms"))).toBeGreaterThan(0);
+  });
+
+  it("replays messages missed while disconnected, without auto-answering old ones", async () => {
+    const { bridge, crisp, telegram, store } = makeBridge({ rules: { 价格: "见官网" } });
+    const now = Date.now();
+    store.setMeta("visitor_delivered_until_ms", String(now - 3_600_000)); // went offline an hour ago
+    crisp.conversations = [
+      { session_id: "s1", updated_at: now },
+      { session_id: "s2", updated_at: now - 86_400_000 }, // untouched since before the outage
+    ];
+    crisp.history.set("s1", [
+      { from: "user", type: "text", content: "价格 a", fingerprint: 1, timestamp: now - 1_800_000 },
+      { from: "user", type: "text", content: "价格 b", fingerprint: 2, timestamp: now - 1_700_000 },
+    ]);
+    crisp.history.set("s2", [{ from: "user", type: "text", content: "ancient", fingerprint: 3, timestamp: now - 86_400_000 }]);
+
+    expect(await bridge.catchUp()).toBe(2);
+    const texts = telegram.texts();
+    expect(texts.at(-1)).toMatch(/补发.*价格 a\n.*补发.*价格 b$/s);
+    expect(texts.join()).not.toContain("ancient");
+    expect(crisp.sent).toEqual([]); // 30-minute-old questions get no keyword reply
+    expect(Number(store.getMeta("visitor_delivered_until_ms"))).toBeGreaterThanOrEqual(now);
+  });
+
+  it("does not advance the marker while the Crisp socket is down", async () => {
+    let connected = false;
+    const { bridge, store } = makeBridge({ connected: () => connected });
+    store.setMeta("visitor_delivered_until_ms", "1000");
+    await bridge.onVisitorMessage(visitor("hi"));
+    bridge.checkpoint();
+    expect(store.getMeta("visitor_delivered_until_ms")).toBe("1000");
+    connected = true;
+    bridge.checkpoint();
+    expect(Number(store.getMeta("visitor_delivered_until_ms"))).toBeGreaterThan(1000);
   });
 });

@@ -29,6 +29,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_topic ON sessions(topic_id);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+-- Visitor messages already delivered to Telegram (dedupes live events and catch-up replays).
+CREATE TABLE IF NOT EXISTS forwarded (
+    session_id  TEXT NOT NULL,
+    fingerprint INTEGER NOT NULL,
+    ts          REAL NOT NULL,
+    PRIMARY KEY (session_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_forwarded_ts ON forwarded(ts);
 `;
 
 const COLUMNS = {
@@ -119,6 +127,33 @@ export class SessionStore {
 
   count(): number {
     return Number((this.db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as Row).n);
+  }
+
+  // ------------------------------------------------------------------ delivery tracking
+
+  wasForwarded(sessionId: string, fingerprint: number): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM forwarded WHERE session_id = ? AND fingerprint = ?").get(sessionId, fingerprint),
+    );
+  }
+
+  markForwarded(sessionId: string, fingerprints: number[]): void {
+    const insert = this.db.prepare("INSERT OR IGNORE INTO forwarded (session_id, fingerprint, ts) VALUES (?, ?, ?)");
+    for (const fingerprint of fingerprints) insert.run(sessionId, fingerprint, now());
+  }
+
+  /** Drop delivery records older than `before` (seconds). */
+  pruneForwarded(before: number): number {
+    return Number(this.db.prepare("DELETE FROM forwarded WHERE ts < ?").run(before).changes);
+  }
+
+  getMeta(key: string): string | undefined {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as Row | undefined;
+    return row ? String(row.value) : undefined;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, value);
   }
 }
 

@@ -37,6 +37,12 @@ export function topicName(nickname: string | null | undefined, sessionId: string
   return [...name].slice(0, TG_TOPIC_NAME_LIMIT).join("");
 }
 
+/** Short local date-time for a Crisp timestamp (milliseconds), e.g. "12/04 14:05". */
+export function formatTimestamp(ms: number | undefined): string {
+  if (!ms) return "";
+  return new Date(ms).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
 export const dashboardUrl = (websiteId: string, sessionId: string) =>
   `https://app.crisp.chat/website/${websiteId}/inbox/${sessionId}/`;
 

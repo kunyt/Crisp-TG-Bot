@@ -18,17 +18,18 @@ async function main(): Promise<number> {
   }
   setLogLevel(cfg.app.logLevel);
 
-  const app = createApp(cfg);
   let stopping = false;
-  const shutdown = async (signal: string) => {
+  const shutdown = async (reason: string, code: number) => {
     if (stopping) return;
     stopping = true;
-    log.info(`Received ${signal}, shutting down`);
-    await app.stop();
-    process.exit(0);
+    log.info(`${reason}, shutting down`);
+    await app.stop().catch((err: unknown) => log.warn(`Error while stopping: ${describeError(err)}`));
+    process.exit(code);
   };
-  process.once("SIGINT", () => void shutdown("SIGINT"));
-  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+  // A fatal runtime error exits with 1 so systemd (Restart=on-failure) starts a fresh process.
+  const app = createApp(cfg, { onFatal: () => void shutdown("Fatal error", 1) });
+  process.once("SIGINT", () => void shutdown("Received SIGINT", 0));
+  process.once("SIGTERM", () => void shutdown("Received SIGTERM", 0));
 
   try {
     await app.start();

@@ -7,6 +7,8 @@
 - 每个 Crisp 会话自动创建一个 TG 话题，置顶访客信息（邮箱、电话、位置、设备、自定义数据，兼容 V2Board 套餐/流量字段）
 - 访客的文字、图片、文件、音频转发到话题；客服在话题内回复文字/图片发回访客
 - 发送成功打 👌 反应，失败在话题内明确提示，不会静默丢消息
+- 访客消息不丢：转发到 TG 成功后才在 Crisp 标记已读；RTM 断线或程序重启期间的访客消息，重连后自动从 Crisp 补发（带「补发」标记，按指纹去重），转发失败的每 5 分钟重试
+- 群内限流时（Telegram 限制单群约 20 条/分钟），同一会话积压的文字合并为一条发送，积压过多会在日志中告警
 - 可选同步在 Crisp 后台的客服回复到话题，多人协作不丢上下文
 - 关键词自动回复（带冷却），以及兼容 OpenAI 协议的 AI 回复（可配模型、接口地址、上下文轮数）
 - 人工客服回复后自动暂停该会话 AI，避免人机抢答
@@ -41,6 +43,8 @@ sudo systemctl start crisp-tg-bot && journalctl -u crisp-tg-bot -f
 - 把程序构建到 `/opt/crisp-tg-bot`；
 - 生成加固过的 `crisp-tg-bot.service`：以临时用户（`DynamicUser`）运行，配置文件仅 root 可读，通过 `LoadCredential` 交给服务，数据保存在 `/var/lib/crisp-tg-bot`；
 - 重复执行即为升级：原地更新代码并重启服务。
+
+Telegram 轮询因致命错误停止时（如 Token 被吊销、同一 Bot 在别处也在运行），进程会以退出码 1 退出，由 systemd 自动重启；配置错误则以退出码 2 退出且不重启。
 
 额外的环境变量可写在 `/etc/crisp-tg-bot/env`。
 
@@ -105,7 +109,8 @@ src/
 ├── crisp.ts       官方 SDK 的薄封装（REST + RTM）
 ├── bridge.ts      核心转发逻辑（Crisp ⇄ Telegram）
 ├── telegram.ts    grammY 处理器：客服回复、/ai /info /close、AI 按钮
-├── store.ts       node:sqlite 会话存储
+├── store.ts       node:sqlite 会话存储与访客消息投递记录
+├── backlog.ts     TG 发送队列积压监控
 ├── mutex.ts       按会话串行的 FIFO 锁
 ├── ai.ts / autoreply.ts / images.ts / formatting.ts / logger.ts
 test/              Vitest 用例
