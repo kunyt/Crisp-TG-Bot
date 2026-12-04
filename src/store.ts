@@ -37,6 +37,13 @@ CREATE TABLE IF NOT EXISTS forwarded (
     PRIMARY KEY (session_id, fingerprint)
 );
 CREATE INDEX IF NOT EXISTS idx_forwarded_ts ON forwarded(ts);
+-- AI answers waiting for an operator to approve them.
+CREATE TABLE IF NOT EXISTS drafts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
 `;
 
 const COLUMNS = {
@@ -145,6 +152,29 @@ export class SessionStore {
   /** Drop delivery records older than `before` (seconds). */
   pruneForwarded(before: number): number {
     return Number(this.db.prepare("DELETE FROM forwarded WHERE ts < ?").run(before).changes);
+  }
+
+  // ------------------------------------------------------------------ AI drafts
+
+  addDraft(sessionId: string, text: string): number {
+    const result = this.db
+      .prepare("INSERT INTO drafts (session_id, text, created_at) VALUES (?, ?, ?)")
+      .run(sessionId, text, now());
+    return Number(result.lastInsertRowid);
+  }
+
+  getDraft(id: number): { id: number; sessionId: string; text: string } | undefined {
+    const row = this.db.prepare("SELECT * FROM drafts WHERE id = ?").get(id) as Row | undefined;
+    return row ? { id: Number(row.id), sessionId: String(row.session_id), text: String(row.text) } : undefined;
+  }
+
+  /** Remove a draft; false if it was already gone (handled by someone else). */
+  takeDraft(id: number): boolean {
+    return Number(this.db.prepare("DELETE FROM drafts WHERE id = ?").run(id).changes) > 0;
+  }
+
+  pruneDrafts(before: number): number {
+    return Number(this.db.prepare("DELETE FROM drafts WHERE created_at < ?").run(before).changes);
   }
 
   getMeta(key: string): string | undefined {

@@ -4,13 +4,23 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
+import { HEADER_FIELDS, type HeaderField } from "./formatting.js";
 
 export class ConfigError extends Error {
   override name = "ConfigError";
 }
 
 export interface Config {
-  bot: { token: string; groupId: number; admins: number[] };
+  bot: {
+    token: string;
+    groupId: number;
+    /** Telegram user ids allowed to act as operators; empty = the group's administrators. */
+    admins: number[];
+    /** Let every group member act as an operator (the behaviour of old versions). */
+    allowAllMembers: boolean;
+    /** Visitor details shown in the topic header. */
+    headerFields: HeaderField[];
+  };
   crisp: {
     id: string;
     key: string;
@@ -34,6 +44,18 @@ export interface Config {
     pauseOnOperatorReply: boolean;
     historySize: number;
     timeoutMs: number;
+    /** "draft": operators approve every AI answer before it is sent; "auto": sent at once. */
+    mode: "draft" | "auto";
+    /** Cap on the length of an answer, 0 = no cap. */
+    maxTokens: number;
+    /** Longer visitor messages are cut before they are sent to the AI. */
+    maxInputChars: number;
+    /** AI answers per conversation per hour, 0 = unlimited. */
+    sessionHourlyLimit: number;
+    /** AI answers per day for the whole bot, 0 = unlimited. */
+    dailyLimit: number;
+    /** An answer containing any of these words is never sent automatically. */
+    blockedWords: string[];
   };
   easyimages: { apiUrl?: string; apiToken?: string; sendAs: "markdown" | "file" };
   /** "keyword1|keyword2" -> reply */
@@ -77,6 +99,19 @@ function int(value: unknown, name: string, fallback?: number): number {
   const n = Number(String(value).trim());
   if (!Number.isInteger(n)) throw new ConfigError(`${name} must be an integer, got ${JSON.stringify(value)}`);
   return n;
+}
+
+function num(value: unknown, name: string, fallback: number): number {
+  if (isEmpty(value)) return fallback;
+  const n = Number(String(value).trim());
+  if (!Number.isFinite(n) || n <= 0) throw new ConfigError(`${name} must be a positive number, got ${JSON.stringify(value)}`);
+  return n;
+}
+
+function strList(value: unknown): string[] {
+  if (isEmpty(value)) return [];
+  const items = Array.isArray(value) ? value : String(value).split(/[,;|\n]/);
+  return items.map((x) => String(x).trim()).filter(Boolean);
 }
 
 function intList(value: unknown): number[] {
@@ -135,6 +170,10 @@ export function loadConfig(file?: string, env: Env = process.env): Config {
       token: str(e("BOT_TOKEN") ?? pick(bot, "token")),
       groupId: int(e("BOT_GROUPID", "BOT_GROUP_ID") ?? pick(bot, "groupId", "group_id"), "bot.groupId"),
       admins: intList(e("BOT_ADMINS") ?? pick(bot, "admins")),
+      allowAllMembers: bool(e("BOT_ALLOW_ALL_MEMBERS") ?? pick(bot, "allowAllMembers"), false),
+      headerFields: (isEmpty(e("BOT_HEADER_FIELDS") ?? pick(bot, "headerFields"))
+        ? [...HEADER_FIELDS]
+        : strList(e("BOT_HEADER_FIELDS") ?? pick(bot, "headerFields")).map((f) => f.toLowerCase())) as HeaderField[],
     },
     crisp: {
       id: str(e("CRISP_ID") ?? pick(crisp, "id")),
@@ -155,7 +194,13 @@ export function loadConfig(file?: string, env: Env = process.env): Config {
       defaultEnabled: bool(e("OPENAI_DEFAULT_ENABLED") ?? pick(oai, "defaultEnabled"), false),
       pauseOnOperatorReply: bool(e("OPENAI_PAUSE_ON_OPERATOR_REPLY") ?? pick(oai, "pauseOnOperatorReply"), true),
       historySize: int(e("OPENAI_HISTORY_SIZE") ?? pick(oai, "historySize"), "openai.historySize", 10),
-      timeoutMs: Number(e("OPENAI_TIMEOUT") ?? pick(oai, "timeout") ?? 30) * 1000,
+      timeoutMs: num(e("OPENAI_TIMEOUT") ?? pick(oai, "timeout"), "openai.timeout", 30) * 1000,
+      mode: str(e("OPENAI_MODE") ?? pick(oai, "mode"), "draft").toLowerCase() as "draft" | "auto",
+      maxTokens: int(e("OPENAI_MAX_TOKENS") ?? pick(oai, "maxTokens"), "openai.maxTokens", 800),
+      maxInputChars: int(e("OPENAI_MAX_INPUT_CHARS") ?? pick(oai, "maxInputChars"), "openai.maxInputChars", 2000),
+      sessionHourlyLimit: int(e("OPENAI_SESSION_HOURLY_LIMIT") ?? pick(oai, "sessionHourlyLimit"), "openai.sessionHourlyLimit", 20),
+      dailyLimit: int(e("OPENAI_DAILY_LIMIT") ?? pick(oai, "dailyLimit"), "openai.dailyLimit", 500),
+      blockedWords: strList(e("OPENAI_BLOCKED_WORDS") ?? pick(oai, "blockedWords")),
     },
     easyimages: {
       apiUrl: optional(e("EASYIMAGES_API_URL", "EasyImages_apiUrl") ?? pick(img, "apiUrl")),
@@ -185,5 +230,12 @@ export function validate(cfg: Config): void {
   }
   if (!["markdown", "file"].includes(cfg.easyimages.sendAs)) problems.push("easyimages.sendAs must be 'markdown' or 'file'");
   if (cfg.openai.historySize < 0) problems.push("openai.historySize must be >= 0");
+  if (!["draft", "auto"].includes(cfg.openai.mode)) problems.push("openai.mode must be 'draft' or 'auto'");
+  for (const name of ["maxTokens", "sessionHourlyLimit", "dailyLimit"] as const) {
+    if (cfg.openai[name] < 0) problems.push(`openai.${name} must be >= 0`);
+  }
+  if (cfg.openai.maxInputChars < 1) problems.push("openai.maxInputChars must be >= 1");
+  const unknown = cfg.bot.headerFields.filter((f) => !(HEADER_FIELDS as readonly string[]).includes(f));
+  if (unknown.length) problems.push(`bot.headerFields: unknown ${unknown.join(", ")} (allowed: ${HEADER_FIELDS.join(", ")})`);
   if (problems.length) throw new ConfigError(`Invalid configuration:\n  - ${problems.join("\n  - ")}`);
 }

@@ -34,6 +34,14 @@ jobs:
           set +e
           CONFIG_FILE=/nonexistent node /opt/crisp-tg-bot/dist/index.js
           test $? -eq 2
+      - name: Upgrade keeps the previous version for rollback
+        shell: bash
+        run: |
+          bash deploy/debian/install.sh --skip-service
+          test -f /opt/crisp-tg-bot.prev/dist/index.js
+          test -f /opt/crisp-tg-bot/dist/index.js
+          test ! -e /opt/crisp-tg-bot.new
+          test "$(stat -c %U /opt/crisp-tg-bot/dist/index.js)" = root
       - name: Unit tests with the installed Node.js
         run: npm ci --no-audit --no-fund && npm test
 

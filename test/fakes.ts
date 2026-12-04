@@ -1,7 +1,7 @@
 import type { Conversation, ConversationMessage } from "crisp-api";
 import { GrammyError } from "grammy";
 import { AutoReplier } from "../src/autoreply.js";
-import type { AIResponderLike } from "../src/ai.js";
+import type { AIResponderLike, AIResult } from "../src/ai.js";
 import { Bridge, type TelegramApi } from "../src/bridge.js";
 import { loadConfig } from "../src/config.js";
 import type { CrispGateway } from "../src/crisp.js";
@@ -34,7 +34,9 @@ export class FakeTelegram {
     this.calls.push(["createForumTopic", name]);
     return { message_thread_id: this.nextId++, name, icon_color: 0 };
   }
-  async sendMessage(_chat: number, text: string, other: { message_thread_id?: number } = {}) {
+  lastMarkup: unknown;
+  async sendMessage(_chat: number, text: string, other: { message_thread_id?: number; reply_markup?: unknown } = {}) {
+    this.lastMarkup = other.reply_markup;
     if (this.deletedTopics.has(other.message_thread_id!)) throw badRequest("message thread not found");
     if (this.failSends > 0) {
       this.failSends--;
@@ -111,8 +113,12 @@ export class FakeAI implements AIResponderLike {
     this.remembered.push([sid, role, content]);
   }
   forget() {}
-  async reply(_sid: string, content: string) {
-    return `AI:${content}`;
+  /** Answers "AI:<question>" unless a limit reason or a fixed answer is set. */
+  limited?: string;
+  answer?: string;
+  async reply(_sid: string, content: string): Promise<AIResult> {
+    if (this.limited) return { limited: this.limited };
+    return { answer: this.answer ?? `AI:${content}` };
   }
 }
 
@@ -122,18 +128,19 @@ export function makeBridge(
   const cfg = loadConfig(undefined, { ...BASE_ENV, ...opts.env });
   const telegram = new FakeTelegram();
   const crisp = new FakeCrisp();
+  const ai = opts.ai ? new FakeAI() : undefined;
   const bridge = new Bridge({
     cfg,
     store: new SessionStore(":memory:"),
     crisp,
     telegram: telegram as unknown as TelegramApi,
-    ai: opts.ai ? new FakeAI() : undefined,
+    ai,
     autoreply: new AutoReplier(opts.rules ?? {}, 600),
     isConnected: opts.connected,
   });
   bridge.echoGraceMs = 0;
   bridge.refreshDelayMs = 0;
-  return { bridge, telegram, crisp, store: bridge.store };
+  return { bridge, telegram, crisp, ai, store: bridge.store };
 }
 
 let visitorFingerprint = 10_000;

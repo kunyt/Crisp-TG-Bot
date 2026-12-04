@@ -2,8 +2,10 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { autoRetry } from "@grammyjs/auto-retry";
+import { type RunnerHandle, run, sequentialize } from "@grammyjs/runner";
 import { apiThrottler } from "@grammyjs/transformer-throttler";
 import { Bot } from "grammy";
+import { AccessControl } from "./access.js";
 import { AIResponder } from "./ai.js";
 import { AutoReplier } from "./autoreply.js";
 import { createBacklogMonitor } from "./backlog.js";
@@ -13,7 +15,7 @@ import { type CrispHandlers, CrispService } from "./crisp.js";
 import { EasyImagesUploader } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
 import { SessionStore } from "./store.js";
-import { registerHandlers } from "./telegram.js";
+import { registerHandlers, updateKey } from "./telegram.js";
 
 const log = createLogger("app");
 
@@ -51,6 +53,7 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
   const crisp = new CrispService(cfg.crisp.id, cfg.crisp.key, cfg.crisp.website);
   let store: SessionStore | undefined;
   const timers: NodeJS.Timeout[] = [];
+  let runner: RunnerHandle | undefined;
 
   async function start(): Promise<void> {
     await crisp.verify();
@@ -88,7 +91,11 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
       uploader,
       isConnected: () => crisp.connected,
     });
-    registerHandlers(bot, bridge);
+    const access = new AccessControl(bot.api, cfg.bot.groupId, cfg.bot);
+    log.info(`Operators: ${access.describe()}; AI answers: ${cfg.openai.mode === "draft" ? "drafts for approval" : "sent automatically"}`);
+    // Updates of one topic run in order, different topics in parallel.
+    bot.use(sequentialize(updateKey));
+    registerHandlers(bot, bridge, access);
 
     const handlers: CrispHandlers = {
       "message:send": bridge.onVisitorMessage,
@@ -106,8 +113,9 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
       }, RETRY_INTERVAL_MS),
     );
     const maintenance = () => {
-      const pruned = store?.pruneForwarded(Date.now() / 1000 - FORWARDED_RETENTION_DAYS * 86400) ?? 0;
-      if (pruned) log.debug(`Pruned ${pruned} old delivery records`);
+      const cutoff = Date.now() / 1000 - FORWARDED_RETENTION_DAYS * 86400;
+      const pruned = (store?.pruneForwarded(cutoff) ?? 0) + (store?.pruneDrafts(cutoff) ?? 0);
+      if (pruned) log.debug(`Pruned ${pruned} old delivery records and AI drafts`);
       if (cfg.app.sessionExpireDays > 0) {
         void bridge.expireIdleSessions(cfg.app.sessionExpireDays).catch((err: unknown) => log.error("Expiry failed", err));
       }
@@ -119,26 +127,29 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
       .setMyCommands(COMMANDS, { scope: { type: "chat", chat_id: cfg.bot.groupId } })
       .catch((err: unknown) => log.warn("Could not register bot commands", err));
 
-    // Pending updates are kept so replies sent while the bot restarted are not lost.
-    // Updates are processed one after another, so operator replies keep their order.
-    // bot.start() only settles when polling ends: by stop(), or on a fatal error such as a revoked
-    // token (401) or a second instance polling the same bot (409). Without polling the bridge is
-    // half dead, so report it and let the service manager restart the process.
-    bot
-      .start({
-        allowed_updates: ["message", "callback_query"],
-        drop_pending_updates: false,
-        onStart: () => log.info("Telegram polling started"),
-      })
-      .catch((err: unknown) => {
+    // Pending updates are kept (no drop) so replies sent while the bot restarted are not lost.
+    await bot.api.deleteWebhook({ drop_pending_updates: false });
+    runner = run(bot, { runner: { fetch: { allowed_updates: ["message", "callback_query"] }, silent: true } });
+    log.info("Telegram polling started");
+    // The runner task only settles when polling ends: by stop(), or on a fatal error such as a
+    // revoked token (401) or a second instance polling the same bot (409). Without polling the
+    // bridge is half dead, so report it and let the service manager restart the process.
+    runner.task()?.then(
+      () => {
+        if (!stopping) opts.onFatal?.(new Error("Telegram polling stopped unexpectedly"));
+      },
+      (err: unknown) => {
         log.error(`Telegram polling stopped: ${describeError(err)}`);
         opts.onFatal?.(err);
-      });
+      },
+    );
   }
 
+  let stopping = false;
   async function stop(): Promise<void> {
+    stopping = true;
     for (const timer of timers) clearInterval(timer);
-    if (bot.isRunning()) await bot.stop();
+    if (runner?.isRunning()) await runner.stop();
     crisp.close();
     store?.close();
   }

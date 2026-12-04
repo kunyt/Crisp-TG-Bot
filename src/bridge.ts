@@ -5,7 +5,7 @@ import type { AIResponderLike } from "./ai.js";
 import type { AutoReplier } from "./autoreply.js";
 import type { Config } from "./config.js";
 import type { CrispGateway } from "./crisp.js";
-import { TG_CAPTION_LIMIT, esc, formatTimestamp, renderHeader, splitHtml, topicName } from "./formatting.js";
+import { TG_CAPTION_LIMIT, esc, formatTimestamp, renderHeader, safeUrl, splitHtml, topicName, visitorLink } from "./formatting.js";
 import { type Bytes, ImageUploadError, type ImageUploader } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
 import { KeyedMutex } from "./mutex.js";
@@ -14,6 +14,7 @@ import { type Session, type SessionStore, newSession } from "./store.js";
 const log = createLogger("bridge");
 
 export const AI_CALLBACK_PREFIX = "ai:";
+export const DRAFT_CALLBACK_PREFIX = "draft:";
 /** Crisp RTM events that change visitor information shown in the topic header. */
 export const PROFILE_EVENTS = [
   "session:set_email",
@@ -105,6 +106,8 @@ export class Bridge {
   private deliveryFailed = false;
   private catchUpRunning = false;
   private catchUpAgain = false;
+  private readonly limitNotices = new Map<string, number>();
+  private readonly draftsInFlight = new Set<number>();
 
   /** Wait before checking whether an operator echo is ours: RTM can beat the HTTP response. */
   echoGraceMs = 2000;
@@ -172,7 +175,7 @@ export class Bridge {
 
   private async postHeader(session: Session, meta?: ConversationMeta): Promise<void> {
     meta ??= await this.fetchMeta(session.sessionId);
-    const text = renderHeader(meta, session.nickname, this.websiteId, session.sessionId);
+    const text = renderHeader(meta, session.nickname, this.websiteId, session.sessionId, this.cfg.bot.headerFields);
     try {
       const msg = await this.tg.sendMessage(this.groupId, text, {
         message_thread_id: session.topicId,
@@ -214,7 +217,7 @@ export class Bridge {
       await this.tg.editMessageText(
         this.groupId,
         session.headerMessageId,
-        renderHeader(meta, session.nickname, this.websiteId, session.sessionId),
+        renderHeader(meta, session.nickname, this.websiteId, session.sessionId, this.cfg.bot.headerFields),
         { parse_mode: "HTML", reply_markup: this.aiKeyboard(session), link_preview_options: { is_disabled: true } },
       );
     } catch (err) {
@@ -270,14 +273,16 @@ export class Bridge {
     }
   }
 
-  private async postMedia(session: Session, kind: MediaKind, url: string, name: string, prefix = ""): Promise<void> {
-    const caption = (prefix + esc(name)).slice(0, TG_CAPTION_LIMIT) || undefined;
+  private async postMedia(session: Session, kind: MediaKind, url: URL, name: string, prefix = ""): Promise<void> {
+    // Cut the visitor-chosen name before escaping so the caption never ends inside an HTML tag.
+    const room = TG_CAPTION_LIMIT - prefix.length - url.host.length - 20;
+    const caption = `${prefix}${esc([...name].slice(0, Math.max(room / 6, 0)).join(""))}（来自 ${esc(url.host)}）`;
     const other = { caption, parse_mode: "HTML" as const };
     const senders: Record<MediaKind, (thread: number) => Promise<unknown>> = {
-      photo: (thread) => this.tg.sendPhoto(this.groupId, url, { ...other, message_thread_id: thread }),
-      document: (thread) => this.tg.sendDocument(this.groupId, url, { ...other, message_thread_id: thread }),
-      animation: (thread) => this.tg.sendAnimation(this.groupId, url, { ...other, message_thread_id: thread }),
-      audio: (thread) => this.tg.sendAudio(this.groupId, url, { ...other, message_thread_id: thread }),
+      photo: (thread) => this.tg.sendPhoto(this.groupId, url.href, { ...other, message_thread_id: thread }),
+      document: (thread) => this.tg.sendDocument(this.groupId, url.href, { ...other, message_thread_id: thread }),
+      animation: (thread) => this.tg.sendAnimation(this.groupId, url.href, { ...other, message_thread_id: thread }),
+      audio: (thread) => this.tg.sendAudio(this.groupId, url.href, { ...other, message_thread_id: thread }),
     };
     try {
       await this.sendToTopic(session, senders[kind]);
@@ -285,7 +290,7 @@ export class Bridge {
       if (!(err instanceof GrammyError)) throw err;
       // Telegram could not fetch the URL (size, format, auth): fall back to a link.
       log.info(`Sending ${kind} by URL failed (${err.description}), posting a link instead`);
-      await this.postText(session, `${prefix}📎 <a href="${esc(url)}">${esc(name || url)}</a>`);
+      await this.postText(session, `${prefix}📎 ${visitorLink(url.href, name)}`);
     }
   }
 
@@ -293,10 +298,13 @@ export class Bridge {
     if (kind === "text" || kind === "note") return this.postText(session, prefix + esc(content));
     const file = content as { url?: string; name?: string; type?: string } | null;
     if ((kind === "file" || kind === "animation" || kind === "audio") && file?.url) {
+      const url = safeUrl(file.url);
+      // Only http(s) links are fetched or shown as links; anything else is shown as text.
+      if (!url) return this.postText(session, `${prefix}📎 ${visitorLink(file.url, String(file.name ?? ""))}`);
       const mime = file.type ?? "";
       const media: MediaKind =
         kind !== "file" ? kind : mime.startsWith("image/") && !mime.endsWith("gif") ? "photo" : "document";
-      return this.postMedia(session, media, file.url, file.name ?? "", prefix);
+      return this.postMedia(session, media, url, String(file.name ?? ""), prefix);
     }
     const summary = typeof content === "string" ? content : JSON.stringify(content);
     return this.postText(session, `${prefix}<i>[${esc(kind)}]</i> ${esc(summary.slice(0, 500))}`);
@@ -514,17 +522,29 @@ export class Bridge {
 
   private async autoAnswer(session: Session, text: string): Promise<void> {
     const sid = session.sessionId;
-    let reply = this.autoreply?.match(sid, text);
-    let label = "💡 自动回复";
-    if (reply === undefined && this.ai && session.aiEnabled) {
-      reply = await this.ai.reply(sid, text);
-      label = "🤖 AI 回复";
-    } else if (this.ai) {
+    const keyword = this.autoreply?.match(sid, text);
+    if (keyword !== undefined) {
       // Keep context so the model knows the conversation if AI is turned on later.
-      this.ai.remember(sid, "user", text);
-      if (reply) this.ai.remember(sid, "assistant", reply);
+      this.ai?.remember(sid, "user", text);
+      this.ai?.remember(sid, "assistant", keyword);
+      return this.sendAutomatic(session, keyword, "💡 自动回复");
     }
-    if (!reply) return;
+    if (!this.ai) return;
+    if (!session.aiEnabled) return this.ai.remember(sid, "user", text);
+
+    const result = await this.ai.reply(sid, text);
+    if ("limited" in result) return this.noticeLimit(session, result.limited);
+    if (!("answer" in result)) return;
+    const lower = result.answer.toLowerCase();
+    const blocked = this.cfg.openai.blockedWords.find((word) => lower.includes(word.toLowerCase()));
+    if (blocked) return this.postDraft(session, result.answer, `含屏蔽词「${blocked}」，未自动发送`);
+    if (this.cfg.openai.mode === "draft") return this.postDraft(session, result.answer);
+    return this.sendAutomatic(session, result.answer, "🤖 AI 回复");
+  }
+
+  /** Send a keyword or AI answer to the visitor and show it in the topic. */
+  private async sendAutomatic(session: Session, reply: string, label: string): Promise<void> {
+    const sid = session.sessionId;
     try {
       this.rememberFingerprint(await this.crisp.sendText(sid, reply, this.cfg.crisp.botName, this.cfg.crisp.botAvatar));
     } catch (err) {
@@ -532,6 +552,59 @@ export class Bridge {
       return this.postText(session, `⚠️ ${label}发送失败：${esc(describeError(err))}`);
     }
     await this.postText(session, `<b>${label}</b>\n${esc(reply)}`);
+  }
+
+  /** Tell operators (at most once an hour per conversation) that the AI is not answering. */
+  private async noticeLimit(session: Session, reason: string): Promise<void> {
+    const last = this.limitNotices.get(session.sessionId) ?? 0;
+    if (Date.now() - last < 3_600_000) return;
+    this.limitNotices.set(session.sessionId, Date.now());
+    if (this.limitNotices.size > 2000) this.limitNotices.delete(this.limitNotices.keys().next().value!);
+    await this.postText(session, `🤖 AI 未回复：${esc(reason)}，请人工处理`);
+  }
+
+  // ================================================================ AI drafts
+
+  /** Post an AI answer for an operator to approve; nothing reaches the visitor yet. */
+  private async postDraft(session: Session, text: string, note?: string): Promise<void> {
+    const id = this.store.addDraft(session.sessionId, text);
+    const shown = text.length > 3500 ? `${text.slice(0, 3500)}…` : text;
+    const html = `<b>🤖 AI 草稿</b>${note ? `（${esc(note)}）` : ""}\n${esc(shown)}\n\n<i>访客还看不到，确认后才会发送</i>`;
+    const keyboard = new InlineKeyboard()
+      .text("✅ 发送给访客", `${DRAFT_CALLBACK_PREFIX}send:${id}`)
+      .text("🗑 忽略", `${DRAFT_CALLBACK_PREFIX}drop:${id}`);
+    await this.sendToTopic(session, (thread) =>
+      this.tg.sendMessage(this.groupId, html, {
+        message_thread_id: thread,
+        parse_mode: "HTML",
+        reply_markup: keyboard,
+        link_preview_options: { is_disabled: true },
+      }),
+    );
+  }
+
+  /**
+   * Send an approved draft to the visitor. Returns false when the draft no longer exists
+   * (already sent or dropped by someone else); throws when Crisp refuses it (draft is kept).
+   */
+  async sendDraft(id: number): Promise<boolean> {
+    if (this.draftsInFlight.has(id)) return false;
+    const draft = this.store.getDraft(id);
+    if (!draft) return false;
+    this.draftsInFlight.add(id);
+    try {
+      const fingerprint = await this.crisp.sendText(draft.sessionId, draft.text, this.cfg.crisp.botName, this.cfg.crisp.botAvatar);
+      this.rememberFingerprint(fingerprint);
+      this.store.takeDraft(id);
+      this.store.touch(draft.sessionId);
+      return true;
+    } finally {
+      this.draftsInFlight.delete(id);
+    }
+  }
+
+  dropDraft(id: number): boolean {
+    return !this.draftsInFlight.has(id) && this.store.takeDraft(id);
   }
 
   /** RTM `message:received`: an operator replied, possibly from the Crisp dashboard. */

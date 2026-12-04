@@ -4,8 +4,14 @@ bot:
   token: "1234:1234567890abcdef"
   # 开启了话题（Topics）的超级群 ID，形如 -100xxxxxxxxxx
   groupId: -1001234567890
-  # 允许回复访客的 TG 用户 ID 列表，留空表示群内所有成员
+  # 允许回复访客、使用命令和按钮的 TG 用户 ID 列表。
+  # 留空时只允许本群管理员（自动读取，5 分钟刷新一次）。
   admins: []
+  # 设为 true 恢复旧版行为：群内任何成员都能以客服身份回复（不推荐）
+  allowAllMembers: false
+  # 话题顶部展示的访客信息，可删减以减少个人信息暴露：
+  # email, phone, subject, location, device, segments, data（自定义数据，如套餐、流量）
+  headerFields: [email, phone, subject, location, device, segments, data]
   # 服务器 IPv6 不通时可打开
   forceIPv4: false
 
@@ -48,9 +54,20 @@ openai:
   defaultEnabled: false
   # 人工客服回复后自动关闭该会话的 AI 回复，避免人机抢答
   pauseOnOperatorReply: true
+  # draft：AI 回答先以草稿发到话题，客服点「发送给访客」才会发出（推荐）
+  # auto：AI 回答直接发给访客
+  mode: draft
+  # 回答中含有这些词时，即使是 auto 模式也只生成草稿（如承诺类词语）
+  blockedWords: ["退款", "赔偿", "保证"]
   # 携带的历史轮数（越多越贵）
   historySize: 10
   timeout: 30
+  # 成本控制：单次回答最大 token 数；访客消息超长部分截断；0 表示不限
+  maxTokens: 800
+  maxInputChars: 2000
+  # 每个会话每小时、整个机器人每天最多调用 AI 的次数，0 表示不限
+  sessionHourlyLimit: 20
+  dailyLimit: 500
   # 系统提示词
   payload: |
     作为简体中文客服，请始终以温柔、耐心的态度回复所有消息，确保每次交互中用户感受到尊重和理解。

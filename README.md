@@ -11,17 +11,20 @@
 - 群内限流时（Telegram 限制单群约 20 条/分钟），同一会话积压的文字合并为一条发送，积压过多会在日志中告警
 - 可选同步在 Crisp 后台的客服回复到话题，多人协作不丢上下文
 - 关键词自动回复（带冷却），以及兼容 OpenAI 协议的 AI 回复（可配模型、接口地址、上下文轮数）
+- AI 默认「草稿模式」：回答先发到话题，客服点按钮确认后才发给访客；可配屏蔽词、单次长度、每会话每小时与每日调用上限
 - 人工客服回复后自动暂停该会话 AI，避免人机抢答
 - 话题内命令：`/ai` 开关 AI、`/info` 刷新访客信息、`/close` 结束会话并关闭话题
 - Crisp 中标记已解决时自动关闭话题，访客再来消息自动重开；话题被误删会自动重建
-- 可选 `admins` 白名单，仅允许指定 TG 用户回复
+- 默认只有群管理员能回复访客、使用命令和按钮，也可用 `admins` 指定用户；非管理员或在无会话的话题里发言会收到提示，不会静默丢弃
+- 不同会话的客服回复并行处理（同一话题内保持顺序），发图慢不会卡住其他会话
+- 访客发来的文件链接只接受 http/https，并显示真实域名，防止伪装链接
 
 ## 技术栈
 
 | 部分 | 选型 |
 | --- | --- |
 | 运行时 | Node.js 26 LTS，ESM + TypeScript 7（strict，编译目标 ES2025） |
-| Telegram | [grammY](https://grammy.dev) 1.48，配合 auto-retry 与 throttler 插件处理限流 |
+| Telegram | [grammY](https://grammy.dev) 1.48，runner 按话题并行处理，auto-retry 与 throttler 插件处理限流 |
 | Crisp | 官方 [node-crisp-api](https://github.com/crisp-im/node-crisp-api) 12.1，自带 RTM 的鉴权、断线重连与事件类型 |
 | AI | 官方 `openai` SDK 7.69，任何兼容 OpenAI 协议的服务都可用 |
 | 存储 | Node 内置 `node:sqlite`，无原生编译依赖 |
@@ -39,10 +42,10 @@ sudo systemctl start crisp-tg-bot && journalctl -u crisp-tg-bot -f
 ```
 
 脚本会：
-- 从 nodejs.org 下载 Node.js 26 LTS 并校验 SHA256（Debian 13 仓库自带的 Node 20 缺少 `node:sqlite`）；
-- 把程序构建到 `/opt/crisp-tg-bot`；
+- 从 nodejs.org 下载 Node.js 26 LTS，校验发布者 GPG 签名（公钥取自 GitHub 上的 nodejs/release-keys）和 SHA256（Debian 13 仓库自带的 Node 20 缺少 `node:sqlite`）；
+- 以 `nobody` 用户、禁用依赖安装脚本（`--ignore-scripts`）在 `/opt/crisp-tg-bot.new` 构建，成功后才替换 `/opt/crisp-tg-bot`；
 - 生成加固过的 `crisp-tg-bot.service`：以临时用户（`DynamicUser`）运行，配置文件仅 root 可读，通过 `LoadCredential` 交给服务，数据保存在 `/var/lib/crisp-tg-bot`；
-- 重复执行即为升级：原地更新代码并重启服务。
+- 重复执行即为升级：旧版本保留在 `/opt/crisp-tg-bot.prev`；构建失败时不动正在运行的版本，重启后 15 秒内服务没有稳定运行则自动回滚。也可以手动回滚：`sudo deploy/debian/install.sh --rollback`。
 
 Telegram 轮询因致命错误停止时（如 Token 被吊销、同一 Bot 在别处也在运行），进程会以退出码 1 退出，由 systemd 自动重启；配置错误则以退出码 2 退出且不重启。
 
@@ -67,15 +70,27 @@ npm run build && npm start      # 开发时可用 npm run dev
 | 变量 | 说明 |
 | --- | --- |
 | `BOT_TOKEN` / `BOT_GROUPID` | Bot Token 与话题群 ID（`-100` 开头） |
-| `BOT_ADMINS` | 允许回复的 TG 用户 ID，逗号分隔 |
+| `BOT_ADMINS` | 允许回复的 TG 用户 ID，逗号分隔；留空为群管理员 |
+| `BOT_ALLOW_ALL_MEMBERS` | `true` 时群内所有成员都能回复（旧版行为，不推荐） |
+| `BOT_HEADER_FIELDS` | 话题顶部展示的访客信息，逗号分隔，见配置示例 |
 | `CRISP_ID` / `CRISP_KEY` / `CRISP_WEBSITE` | Crisp 插件 ID、Key 与网站 ID |
 | `CRISP_OPERATOR_NAME` | 访客看到的客服名，`{name}` 替换为 TG 昵称 |
 | `EASYIMAGES_API_URL` / `EASYIMAGES_API_TOKEN` | 图床，用于把客服图片发给访客 |
 | `AUTOREPLY` | YAML 映射：`"关键词1\|关键词2": "回复"` |
 | `OPENAI_APIKEY` / `OPENAI_BASEURL` / `OPENAI_MODEL` | AI 回复 |
 | `OPENAI_DEFAULT_ENABLED` | 新会话是否默认开启 AI（默认 `false`） |
+| `OPENAI_MODE` | `draft`（默认，客服确认后发送）或 `auto`（直接发送） |
+| `OPENAI_BLOCKED_WORDS` | 回答含这些词时只生成草稿，逗号分隔 |
+| `OPENAI_MAX_TOKENS` / `OPENAI_MAX_INPUT_CHARS` | 单次回答长度上限 / 访客消息截断长度 |
+| `OPENAI_SESSION_HOURLY_LIMIT` / `OPENAI_DAILY_LIMIT` | 每会话每小时 / 全局每天的 AI 调用上限，0 为不限 |
 | `OPENAI_PAYLOAD` | 系统提示词 |
 | `DATA_DIR` / `SESSION_EXPIRE_DAYS` / `LOG_LEVEL` | 数据目录、会话过期天数、日志级别 |
+
+## 隐私与权限
+
+- 访客的邮箱、电话、位置、设备和自定义数据会显示在 TG 群里，群内所有成员（包括以后加入的）都能看到。用 `headerFields` 只保留必要的字段，并在 Telegram 群设置中把「新成员可见历史消息」关闭。
+- 开启 AI 后，访客消息会发送到所配置的 AI 服务商。请在网站的隐私政策中说明这一点，必要时只对部分会话开启 AI。
+- 客服发给访客的图片会上传到图床，成为可公开访问的链接；图床请使用 https。
 
 ## 准备工作
 
@@ -88,6 +103,7 @@ npm run build && npm start      # 开发时可用 npm run dev
 
 1. 创建群聊并拉入 Bot
 2. 在群设置中开启话题（Topics），将 Bot 设为管理员，并授予「管理话题」「置顶消息」权限
+3. 把负责回复访客的客服设为群管理员（或在 `admins` 中列出），普通成员只能查看
 
 ### 申请 Crisp 插件
 
@@ -108,7 +124,8 @@ src/
 ├── config.ts      YAML + 环境变量配置与校验
 ├── crisp.ts       官方 SDK 的薄封装（REST + RTM）
 ├── bridge.ts      核心转发逻辑（Crisp ⇄ Telegram）
-├── telegram.ts    grammY 处理器：客服回复、/ai /info /close、AI 按钮
+├── telegram.ts    grammY 处理器：客服回复、/ai /info /close、AI 开关与草稿按钮
+├── access.ts      客服权限（群管理员 / admins 白名单）
 ├── store.ts       node:sqlite 会话存储与访客消息投递记录
 ├── backlog.ts     TG 发送队列积压监控
 ├── mutex.ts       按会话串行的 FIFO 锁

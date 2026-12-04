@@ -5,11 +5,35 @@ export const TG_TEXT_LIMIT = 4096;
 export const TG_CAPTION_LIMIT = 1024;
 export const TG_TOPIC_NAME_LIMIT = 128;
 
+/** Escape text for Telegram HTML, including quotes so it is also safe inside attributes. */
 export function esc(value: unknown): string {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+/** The URL if it is a valid http(s) URL, otherwise undefined (blocks javascript:, tg:, data: ...). */
+export function safeUrl(value: unknown): URL | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A link to a visitor-supplied URL that always shows the real host next to the visitor-chosen
+ * name, so a file called "invoice.pdf" cannot hide where it really points. Non-http(s) URLs are
+ * shown as plain text, never as a link.
+ */
+export function visitorLink(rawUrl: unknown, name: string): string {
+  const url = safeUrl(rawUrl);
+  if (!url) return `${esc(name || "文件")}（无效链接：${esc(String(rawUrl ?? "").slice(0, 200))}）`;
+  return `<a href="${esc(url.href)}">${esc(name || url.pathname.split("/").pop() || url.host)}</a>（来自 ${esc(url.host)}）`;
 }
 
 /**
@@ -46,29 +70,40 @@ export function formatTimestamp(ms: number | undefined): string {
 export const dashboardUrl = (websiteId: string, sessionId: string) =>
   `https://app.crisp.chat/website/${websiteId}/inbox/${sessionId}/`;
 
-export function renderHeader(meta: ConversationMeta, nickname: string, websiteId: string, sessionId: string): string {
+/** Visitor details that can be shown in the topic header (`bot.headerFields`). */
+export const HEADER_FIELDS = ["email", "phone", "subject", "location", "device", "segments", "data"] as const;
+export type HeaderField = (typeof HEADER_FIELDS)[number];
+
+export function renderHeader(
+  meta: ConversationMeta,
+  nickname: string,
+  websiteId: string,
+  sessionId: string,
+  fields: readonly HeaderField[] = HEADER_FIELDS,
+): string {
   const lines = [`📠 <b>Crisp 会话</b> · ${esc(nickname)}`, ""];
-  const add = (icon: string, label: string, value: unknown) => {
-    if (value === undefined || value === null || value === "") return;
+  const show = new Set(fields);
+  const add = (field: HeaderField, icon: string, label: string, value: unknown) => {
+    if (!show.has(field) || value === undefined || value === null || value === "") return;
     lines.push(`${icon} <b>${label}</b>：${esc(value)}`);
   };
 
-  add("📧", "邮箱", meta.email);
-  add("📱", "电话", meta.phone);
-  add("🏷", "主题", meta.subject);
+  add("email", "📧", "邮箱", meta.email);
+  add("phone", "📱", "电话", meta.phone);
+  add("subject", "🏷", "主题", meta.subject);
   const geo = meta.device?.geolocation ?? {};
-  add("📍", "位置", [geo.country, geo.region, geo.city].filter(Boolean).join(" "));
+  add("location", "📍", "位置", [geo.country, geo.region, geo.city].filter(Boolean).join(" "));
   const system = meta.device?.system ?? {};
-  add("💻", "设备", [system.os?.name, system.browser?.name].filter(Boolean).join(" / "));
-  add("🔖", "标签", (meta.segments ?? []).join(", "));
+  add("device", "💻", "设备", [system.os?.name, system.browser?.name].filter(Boolean).join(" / "));
+  add("segments", "🔖", "标签", (meta.segments ?? []).join(", "));
 
   // V2Board-compatible fields first, then any other custom data.
   const data = meta.data ?? {};
-  if ("Plan" in data) add("🪪", "套餐", data.Plan);
-  if ("UsedTraffic" in data && "AllTraffic" in data) add("🗒", "流量", `${data.UsedTraffic} / ${data.AllTraffic}`);
+  if ("Plan" in data) add("data", "🪪", "套餐", data.Plan);
+  if ("UsedTraffic" in data && "AllTraffic" in data) add("data", "🗒", "流量", `${data.UsedTraffic} / ${data.AllTraffic}`);
   const shown = new Set(["Plan", "UsedTraffic", "AllTraffic"]);
   for (const [key, value] of Object.entries(data).slice(0, 12)) {
-    if (!shown.has(key)) add("▫️", esc(key), value);
+    if (!shown.has(key)) add("data", "▫️", esc(key), value);
   }
 
   lines.push(`\n<a href="${esc(dashboardUrl(websiteId, sessionId))}">在 Crisp 中打开</a>`);

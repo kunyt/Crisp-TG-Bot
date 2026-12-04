@@ -26,7 +26,7 @@ describe("Bridge", () => {
   });
 
   it("uses keyword replies, then AI, and pauses AI when a human replies", async () => {
-    const { bridge, crisp, store } = makeBridge({ env: { OPENAI_DEFAULT_ENABLED: "true" }, ai: true, rules: { 价格: "见官网" } });
+    const { bridge, crisp, store } = makeBridge({ env: { OPENAI_DEFAULT_ENABLED: "true", OPENAI_MODE: "auto" }, ai: true, rules: { 价格: "见官网" } });
     await bridge.onVisitorMessage(visitor("价格多少"));
     expect(crisp.sent.at(-1)).toEqual(["session_abc", "见官网", "智能客服"]);
 
@@ -177,5 +177,58 @@ describe("Visitor delivery", () => {
     connected = true;
     bridge.checkpoint();
     expect(Number(store.getMeta("visitor_delivered_until_ms"))).toBeGreaterThan(1000);
+  });
+});
+
+describe("AI review (M5) and safe links (M1)", () => {
+  it("posts AI answers as drafts and sends them only when approved, once", async () => {
+    const { bridge, crisp, telegram, store } = makeBridge({ env: { OPENAI_DEFAULT_ENABLED: "true" }, ai: true });
+    await bridge.onVisitorMessage(visitor("能退款吗"));
+    expect(crisp.sent).toEqual([]); // nothing reached the visitor
+    const draft = telegram.calls.at(-1)!;
+    expect(draft[2]).toContain("AI 草稿");
+    expect(draft[2]).toContain("AI:能退款吗");
+
+    const id = Number(/send:(\d+)/.exec(JSON.stringify(telegram.lastMarkup))?.[1]);
+    expect(await bridge.sendDraft(id)).toBe(true);
+    expect(crisp.sent).toEqual([["session_abc", "AI:能退款吗", "智能客服"]]);
+    expect(await bridge.sendDraft(id)).toBe(false); // second click
+    expect(bridge.dropDraft(id)).toBe(false);
+    expect(store.getDraft(id)).toBeUndefined();
+  });
+
+  it("keeps a draft when Crisp refuses it, and drafts blocked words even in auto mode", async () => {
+    const { bridge, crisp, ai, telegram } = makeBridge({
+      env: { OPENAI_DEFAULT_ENABLED: "true", OPENAI_MODE: "auto", OPENAI_BLOCKED_WORDS: "退款,refund" },
+      ai: true,
+    });
+    ai!.answer = "可以全额退款";
+    await bridge.onVisitorMessage(visitor("能退吗"));
+    expect(crisp.sent).toEqual([]);
+    expect(telegram.texts().at(-1)).toContain("屏蔽词「退款」");
+
+    const id = Number(/send:(\d+)/.exec(JSON.stringify(telegram.lastMarkup))?.[1]);
+    crisp.sendText = async () => {
+      throw new Error("crisp down");
+    };
+    await expect(bridge.sendDraft(id)).rejects.toThrow("crisp down");
+    expect(bridge.dropDraft(id)).toBe(true); // still there after the failure
+  });
+
+  it("tells operators once when the AI limit is reached", async () => {
+    const { bridge, ai, telegram } = makeBridge({ env: { OPENAI_DEFAULT_ENABLED: "true" }, ai: true });
+    ai!.limited = "已达今日 AI 调用上限（1 次）";
+    await bridge.onVisitorMessage(visitor("a"));
+    await bridge.onVisitorMessage(visitor("b"));
+    expect(telegram.texts().filter((t) => t.includes("AI 未回复"))).toHaveLength(1);
+  });
+
+  it("shows the real host of visitor files and never links other schemes", async () => {
+    const { bridge, telegram } = makeBridge();
+    await bridge.onVisitorMessage(visitor({ name: "invoice.pdf", url: 'https://evil.example/a.zip"x', type: "application/zip" }, { type: "file" }));
+    expect(telegram.texts().at(-1)).toContain("（来自 evil.example）");
+    expect(telegram.texts().at(-1)).not.toContain('a.zip"x');
+    await bridge.onVisitorMessage(visitor({ name: "pay", url: "javascript:alert(1)" }, { type: "file" }));
+    expect(telegram.texts().at(-1)).not.toContain("<a ");
   });
 });

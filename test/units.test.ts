@@ -148,3 +148,76 @@ describe("SessionStore delivery records", () => {
     expect(store.getMeta("k")).toBe("v");
   });
 });
+
+describe("visitor links (M1)", () => {
+  it("escapes quotes so a URL cannot break out of the href", async () => {
+    const { esc, visitorLink } = await import("../src/formatting.js");
+    expect(esc('a"b')).toBe("a&quot;b");
+    const html = visitorLink('https://evil.example/x" onclick="y', "invoice.pdf");
+    expect(html).not.toContain('" onclick');
+    expect(html).toContain("（来自 evil.example）");
+  });
+
+  it("never links non-http URLs", async () => {
+    const { visitorLink } = await import("../src/formatting.js");
+    for (const url of ["javascript:alert(1)", "tg://resolve?domain=x", "data:text/html,hi", "not a url"]) {
+      expect(visitorLink(url, "f")).not.toContain("<a ");
+    }
+  });
+});
+
+describe("header fields (M6)", () => {
+  it("shows only the configured visitor details", () => {
+    const meta = { email: "a@b.c", phone: "123", data: { Plan: "Pro" } };
+    const html = renderHeader(meta, "n", "w", "s", ["phone"]);
+    expect(html).toContain("123");
+    expect(html).not.toContain("a@b.c");
+    expect(html).not.toContain("Pro");
+  });
+
+  it("rejects unknown fields and bad numbers in config", () => {
+    expect(() => loadConfig(undefined, { ...BASE_ENV, BOT_HEADER_FIELDS: "email,password" })).toThrow(/password/);
+    expect(() => loadConfig(undefined, { ...BASE_ENV, OPENAI_TIMEOUT: "abc" })).toThrow(/openai.timeout/);
+    expect(loadConfig(undefined, BASE_ENV).openai.mode).toBe("draft");
+  });
+});
+
+describe("AccessControl (M2)", () => {
+  it("defaults to group admins, refreshes on a miss, and fails closed", async () => {
+    const { AccessControl } = await import("../src/access.js");
+    let t = 0;
+    let admins = [{ user: { id: 1, is_bot: false } }, { user: { id: 99, is_bot: true } }];
+    let calls = 0;
+    const api = {
+      getChatAdministrators: async () => {
+        calls++;
+        return admins;
+      },
+    };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const access = new AccessControl(api as any, -100, { admins: [], allowAllMembers: false }, () => t);
+    expect(await access.allowed({ userId: 1 })).toBe(true);
+    expect(await access.allowed({ userId: 2 })).toBe(false);
+    expect(await access.allowed({ userId: 99, isBot: true })).toBe(false);
+    expect(await access.allowed({ senderChatId: -100 })).toBe(true); // anonymous admin
+    expect(calls).toBe(1); // the miss for user 2 came too soon to refresh
+
+    admins = [...admins, { user: { id: 2, is_bot: false } }]; // promoted
+    t = 61_000;
+    expect(await access.allowed({ userId: 2 })).toBe(true);
+
+    const cold = new AccessControl({ getChatAdministrators: async () => { throw new Error("down"); } } as never, -100, {
+      admins: [],
+      allowAllMembers: false,
+    });
+    expect(await cold.allowed({ userId: 1 })).toBe(false);
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const listed = new AccessControl(api as any, -100, { admins: [7], allowAllMembers: false });
+    expect(await listed.allowed({ userId: 7 })).toBe(true);
+    expect(await listed.allowed({ userId: 1 })).toBe(false);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const open = new AccessControl(api as any, -100, { admins: [], allowAllMembers: true });
+    expect(await open.allowed({ userId: 12345 })).toBe(true);
+  });
+});
