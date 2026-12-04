@@ -43,8 +43,11 @@ export interface CrispGateway {
   setState(sessionId: string, state: ConversationState): Promise<void>;
   /** Conversations ordered by last update, newest first (used to catch up after downtime). */
   listRecentConversations(page: number): Promise<Conversation[]>;
-  /** Messages of a conversation newer than `timestampAfter` (milliseconds). */
-  getMessagesAfter(sessionId: string, timestampAfter: number): Promise<ConversationMessage[]>;
+  /**
+   * One page of a conversation's messages, the newest ones before `timestampBefore` (ms), or the
+   * newest overall when it is omitted. This is Crisp's own paging scheme for message history.
+   */
+  getMessagesBefore(sessionId: string, timestampBefore?: number): Promise<ConversationMessage[]>;
 }
 
 export type CrispHandlers = { [K in EventName]?: (data: EventsMap[K]) => Promise<void> };
@@ -58,6 +61,8 @@ class ObservableCrisp extends Crisp {
 
 export class CrispService implements CrispGateway {
   readonly client = new ObservableCrisp();
+  /** When the RTM socket was last seen disconnected (undefined while connected). */
+  private disconnectedSince: number | undefined = Date.now();
 
   constructor(
     identifier: string,
@@ -104,13 +109,28 @@ export class CrispService implements CrispGateway {
       onUnauthorized?.();
     });
     socket?.on("connect", () => {
+      this.disconnectedSince = undefined;
       log.info("Crisp RTM connected");
       onConnect?.();
     });
-    socket?.on("disconnect", (reason: string) => log.warn(`Crisp RTM disconnected: ${reason}`));
+    socket?.on("disconnect", (reason: string) => {
+      this.disconnectedSince ??= Date.now();
+      log.warn(`Crisp RTM disconnected: ${reason}`);
+    });
     socket?.io.on("reconnect_attempt", (n: number) => log.info(`Reconnecting to Crisp RTM (attempt ${n})`));
     log.info(`Listening to Crisp RTM events: ${Object.keys(handlers).join(", ")}`);
-    if (socket?.connected) onConnect?.(); // connected before the listener was attached
+    if (socket?.connected) {
+      this.disconnectedSince = undefined;
+      onConnect?.(); // connected before the listener was attached
+    }
+  }
+
+  /**
+   * How long the RTM socket has been down (0 while connected). socket.io does not reconnect after
+   * a server-side disconnect, so the app restarts the process when this grows too large.
+   */
+  get disconnectedForMs(): number {
+    return this.disconnectedSince === undefined ? 0 : Date.now() - this.disconnectedSince;
   }
 
   /** Whether the RTM socket is currently connected (events are flowing). */
@@ -163,10 +183,8 @@ export class CrispService implements CrispGateway {
     );
   }
 
-  getMessagesAfter(sessionId: string, timestampAfter: number): Promise<ConversationMessage[]> {
-    return withRetry(() =>
-      this.client.website.getMessagesInConversation(this.websiteId, sessionId, undefined, timestampAfter),
-    );
+  getMessagesBefore(sessionId: string, timestampBefore?: number): Promise<ConversationMessage[]> {
+    return withRetry(() => this.client.website.getMessagesInConversation(this.websiteId, sessionId, timestampBefore));
   }
 }
 

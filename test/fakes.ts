@@ -103,8 +103,13 @@ export class FakeCrisp implements CrispGateway {
   async listRecentConversations(page: number) {
     return (page === 1 ? this.conversations : []) as Conversation[];
   }
-  async getMessagesAfter(sessionId: string, after: number) {
-    return (this.history.get(sessionId) ?? []).filter((m) => (m.timestamp ?? 0) > after) as ConversationMessage[];
+  /** Pages of at most `pageSize` messages, newest before `before`, oldest first like Crisp. */
+  pageSize = 3;
+  async getMessagesBefore(sessionId: string, before?: number) {
+    const older = (this.history.get(sessionId) ?? [])
+      .filter((m) => before === undefined || (m.timestamp ?? 0) < before)
+      .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
+    return older.slice(-this.pageSize) as ConversationMessage[];
   }
   async getMeta() {
     return { email: "a@b.c", data: { Plan: "<Pro>" } };

@@ -33,24 +33,84 @@
 
 ## 部署
 
+部署前请先完成下文「准备工作」：拿到 Bot Token、建好开启话题的群（Bot 是管理员），并在 Crisp 安装好插件。
+
 ### Debian 13（systemd 服务，推荐）
 
+**首次安装**
+
 ```bash
+sudo apt-get install -y git
 git clone https://github.com/kunyt/Crisp-TG-Bot.git && cd Crisp-TG-Bot
-sudo deploy/debian/install.sh
-sudo nano /etc/crisp-tg-bot/config.yml
-sudo systemctl start crisp-tg-bot && journalctl -u crisp-tg-bot -f
+sudo deploy/debian/install.sh                 # 安装 Node.js、构建程序、注册服务
+sudo nano /etc/crisp-tg-bot/config.yml        # 填写 Token、群 ID、Crisp 插件信息
+sudo systemctl start crisp-tg-bot
+journalctl -u crisp-tg-bot -f                 # 查看日志
 ```
 
-脚本会：
-- 从 nodejs.org 下载 Node.js 26 LTS，校验发布者 GPG 签名（公钥取自 GitHub 上的 nodejs/release-keys）和 SHA256（Debian 13 仓库自带的 Node 20 缺少 `node:sqlite`）；
+启动成功后，日志里依次出现 `Crisp credentials verified`、`Logged in to Telegram`、`Crisp RTM connected`、`Telegram polling started`。随后在网站上用访客身份发一条消息，确认群里自动建了话题；在话题里回复一条，确认访客能收到。
+
+安装脚本会：
+- 从 nodejs.org 下载 Node.js 26 LTS，先校验发布者 GPG 签名（公钥取自 GitHub 上的 nodejs/release-keys），再校验 SHA256。Debian 13 仓库自带的 Node 20 缺少 `node:sqlite`，所以不能用；
 - 以 `nobody` 用户、禁用依赖安装脚本（`--ignore-scripts`）在 `/opt/crisp-tg-bot.new` 构建，成功后才替换 `/opt/crisp-tg-bot`；
-- 生成加固过的 `crisp-tg-bot.service`：以临时用户（`DynamicUser`）运行，配置文件仅 root 可读，通过 `LoadCredential` 交给服务，数据保存在 `/var/lib/crisp-tg-bot`；
-- 重复执行即为升级：旧版本保留在 `/opt/crisp-tg-bot.prev`；构建失败时不动正在运行的版本，重启后 15 秒内服务没有稳定运行则自动回滚。也可以手动回滚：`sudo deploy/debian/install.sh --rollback`。
+- 生成加固过的 `crisp-tg-bot.service`：以临时用户（`DynamicUser`）运行，配置文件仅 root 可读，通过 `LoadCredential` 交给服务；数据保存在 `/var/lib/crisp-tg-bot`。
 
-Telegram 轮询因致命错误停止时（如 Token 被吊销、同一 Bot 在别处也在运行），进程会以退出码 1 退出，由 systemd 自动重启。配置错误（包括 Crisp 插件密钥失效、数据库来自更新的版本）则以退出码 2 退出且不重启，请查看日志修正后手动启动。
+**升级**
 
-额外的环境变量可写在 `/etc/crisp-tg-bot/env`。
+```bash
+cd Crisp-TG-Bot && git pull
+sudo deploy/debian/install.sh
+```
+
+再次运行脚本就是升级，配置文件不会被覆盖：
+- 新版本构建成功后才替换，旧版本保留在 `/opt/crisp-tg-bot.prev`；
+- 构建失败时，正在运行的版本不受影响；
+- 重启后 15 秒内服务没能稳定运行，会自动回滚到旧版本。
+
+升级前请看一眼 [docs/AUDIT.md](docs/AUDIT.md) 末尾的「升级注意事项」。从 3.0 早期版本升级时要注意两点：默认只有群管理员能回复访客；AI 默认先生成草稿，客服确认后才发送。
+
+**回滚**
+
+```bash
+sudo deploy/debian/install.sh --rollback
+```
+
+在当前版本和 `/opt/crisp-tg-bot.prev` 之间切换，并重启服务。
+
+**服务管理**
+
+| 操作 | 命令 |
+| --- | --- |
+| 查看状态 | `systemctl status crisp-tg-bot` |
+| 查看日志 | `journalctl -u crisp-tg-bot -f`（最近一小时：`journalctl -u crisp-tg-bot --since -1h`） |
+| 修改配置后生效 | `sudo systemctl restart crisp-tg-bot` |
+| 停止 / 禁止开机启动 | `sudo systemctl stop crisp-tg-bot` / `sudo systemctl disable crisp-tg-bot` |
+
+退出码说明：
+- **退出码 1**：运行中出现致命错误，systemd 会自动重启。例如 Telegram 轮询停止（Token 被吊销、同一个 Bot 在别处也在运行），或者与 Crisp 实时通道断开超过 5 分钟。
+- **退出码 2**：配置错误，不会自动重启。例如缺少必填项、Crisp 插件密钥失效、数据库来自更新的版本。请按日志提示修正后执行 `sudo systemctl start crisp-tg-bot`。
+
+额外的环境变量可以写在 `/etc/crisp-tg-bot/env`，每行一个 `KEY=value`，优先级高于配置文件。
+
+**网络受限的服务器**
+- 服务器配置了 IPv6 但不通：在配置里设置 `bot.forceIPv4: true`。
+- 访问 nodejs.org、GitHub 或 npm 困难：可以指定镜像，签名校验照常进行，只是换了下载来源。`sudo` 默认会清空环境变量，所以要用 `sudo env ...` 传入：
+
+  ```bash
+  sudo env NODE_MIRROR=https://npmmirror.com/mirrors/node \
+       NODE_RELEASE_KEYS_URL=https://<可访问的地址>/pubring.kbx \
+       npm_config_registry=https://registry.npmmirror.com \
+       deploy/debian/install.sh
+  ```
+
+**卸载**
+
+```bash
+sudo systemctl disable --now crisp-tg-bot
+sudo rm -rf /opt/crisp-tg-bot /opt/crisp-tg-bot.prev /etc/systemd/system/crisp-tg-bot.service /etc/crisp-tg-bot
+sudo systemctl daemon-reload
+# 数据（会话库与备份）在 /var/lib/private/crisp-tg-bot，确认不再需要后再删除
+```
 
 ### 手动运行（其他系统）
 
@@ -62,11 +122,21 @@ cp config.yml.example config.yml && nano config.yml
 npm run build && npm start      # 开发时可用 npm run dev
 ```
 
-会话数据库默认保存在 `./data/sessions.sqlite3`。
+数据默认保存在 `./data`（会话库 `sessions.sqlite3` 和每日备份 `backups/`），可以用 `DATA_DIR` 修改。程序退出后不会自动重启，请交给 systemd、pm2 等进程管理工具，并按上面的退出码约定处理：1 需要重启，2 不要重启。
 
 ### 备份
 
-程序每天把数据库完整备份到数据目录下的 `backups/sessions-日期.sqlite3`（systemd 部署时为 `/var/lib/crisp-tg-bot/backups/`），保留最近 7 份。备份用 SQLite 的 `VACUUM INTO` 生成，运行中也是一致的；请不要直接复制正在使用的 `sessions.sqlite3`（WAL 模式下可能得到不完整的副本）。恢复时停止服务，用备份文件替换 `sessions.sqlite3` 并删除同目录的 `-wal`、`-shm` 文件后再启动。
+程序每天把数据库完整备份到数据目录下的 `backups/sessions-日期.sqlite3`，保留最近 7 份；systemd 部署时位于 `/var/lib/crisp-tg-bot/backups/`。备份用 SQLite 的 `VACUUM INTO` 生成，运行中也是一致的。请不要直接复制正在使用的 `sessions.sqlite3`，WAL 模式下可能得到不完整的副本。
+
+从备份恢复（systemd 部署）：
+
+```bash
+sudo systemctl stop crisp-tg-bot
+cd /var/lib/crisp-tg-bot
+sudo cp backups/sessions-2026-12-04.sqlite3 sessions.sqlite3   # 换成要恢复的日期
+sudo rm -f sessions.sqlite3-wal sessions.sqlite3-shm
+sudo systemctl start crisp-tg-bot                              # systemd 会自动修正文件属主
+```
 
 数据库带有结构版本号：回滚到旧版程序时如果数据库已被新版升级，程序会拒绝启动并提示，而不是写坏数据。
 

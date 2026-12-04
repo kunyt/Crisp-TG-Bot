@@ -246,6 +246,9 @@ describe("toCrispMarkdown (L6)", () => {
     ).toBe("***abc***");
     expect(toCrispMarkdown("x = 1", [{ type: "pre", offset: 0, length: 5, language: "js" }])).toBe("```js\nx = 1\n```");
     expect(toCrispMarkdown("plain")).toBe("plain");
+    expect(toCrispMarkdown("wiki", [{ type: "text_link", offset: 0, length: 4, url: "https://w.example/A_(b)" }])).toBe(
+      "[wiki](https://w.example/A_%28b%29)",
+    );
   });
 });
 

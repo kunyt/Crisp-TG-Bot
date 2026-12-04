@@ -42,6 +42,8 @@ const RETRY_INTERVAL_MS = 5 * 60_000;
 const CHECKPOINT_INTERVAL_MS = 60_000;
 /** Delivery records are kept this long to dedupe replays. */
 const FORWARDED_RETENTION_DAYS = 7;
+/** Restart (exit 1) when the Crisp RTM socket stays down this long; socket.io gives up after a server-side disconnect. */
+const RTM_DOWN_LIMIT_MS = 5 * 60_000;
 /** Daily database backups kept in <dataDir>/backups. */
 const BACKUPS_KEPT = 7;
 
@@ -130,6 +132,12 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
       setInterval(() => {
         if (bridge.needsCatchUp && crisp.connected) void bridge.catchUp();
       }, RETRY_INTERVAL_MS),
+      setInterval(() => {
+        const down = crisp.disconnectedForMs;
+        if (down > RTM_DOWN_LIMIT_MS) {
+          opts.onFatal?.(new Error(`Crisp RTM has been disconnected for ${Math.round(down / 60_000)} minutes`));
+        }
+      }, 30_000),
     );
     const maintenance = () => {
       const cutoff = Date.now() / 1000 - FORWARDED_RETENTION_DAYS * 86400;
@@ -146,8 +154,7 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
         void bridge.expireIdleSessions(cfg.app.sessionExpireDays).catch((err: unknown) => log.error("Expiry failed", err));
       }
     };
-    timers.push(setInterval(maintenance, 6 * 3600 * 1000));
-    setTimeout(maintenance, 120_000).unref();
+    timers.push(setInterval(maintenance, 6 * 3600 * 1000), setTimeout(maintenance, 120_000));
 
     await bot.api
       .setMyCommands(COMMANDS, { scope: { type: "chat", chat_id: cfg.bot.groupId } })
@@ -174,7 +181,7 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
   let stopping = false;
   async function stop(): Promise<void> {
     stopping = true;
-    for (const timer of timers) clearInterval(timer);
+    for (const timer of timers) clearTimeout(timer); // clears intervals too
     // Stop taking new work, let what is in flight finish, then close the database.
     if (runner?.isRunning()) await runner.stop();
     crisp.close();

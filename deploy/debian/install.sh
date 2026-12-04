@@ -9,6 +9,11 @@
 #   --force          allow running on a release other than Debian 13
 #   --rollback       switch back to the previous version and restart
 #
+# Environment (optional, for restricted networks; pass with `sudo env NAME=value ...`):
+#   NODE_MIRROR            Node.js download base, default https://nodejs.org/dist
+#   NODE_RELEASE_KEYS_URL  keyring of Node.js releasers, default from github.com/nodejs/release-keys
+#   npm_config_registry    npm registry used for the build
+#
 # Re-running the script upgrades: the new version is built next to the running one and only
 # swapped in when the build succeeded; if the restarted service does not stay up, the previous
 # version is restored automatically.
@@ -92,19 +97,22 @@ install_nodejs() {
     *) die "unsupported architecture $(uname -m)" ;;
   esac
   # Debian 13 ships Node.js 20, which lacks node:sqlite; install the official LTS build instead.
-  local base="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x"
+  # NODE_MIRROR / NODE_RELEASE_KEYS_URL: alternative sources for restricted networks. The
+  # signature check below still applies, so a mirror cannot slip in a modified build.
+  local base="${NODE_MIRROR:-https://nodejs.org/dist}/latest-v${NODE_MAJOR}.x"
+  local keys_url="${NODE_RELEASE_KEYS_URL:-https://github.com/nodejs/release-keys/raw/HEAD/gpg/pubring.kbx}"
   local tmp file
   tmp="$(mktemp -d)"
   curl -fsSL "$base/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt"
   # The checksum file is signed by a Node.js releaser. Their keys come from a second source
   # (GitHub), so a tampered download from nodejs.org alone cannot pass.
   curl -fsSL "$base/SHASUMS256.txt.sig" -o "$tmp/SHASUMS256.txt.sig"
-  curl -fsSL https://github.com/nodejs/release-keys/raw/HEAD/gpg/pubring.kbx -o "$tmp/pubring.kbx"
+  curl -fsSL "$keys_url" -o "$tmp/pubring.kbx"
   gpgv --keyring "$tmp/pubring.kbx" "$tmp/SHASUMS256.txt.sig" "$tmp/SHASUMS256.txt" 2>/dev/null \
     || die "the Node.js checksum file is not signed by a Node.js release key"
   file="$(grep -oE "node-v${NODE_MAJOR}\.[0-9]+\.[0-9]+-linux-${arch}\.tar\.xz" "$tmp/SHASUMS256.txt" | head -1)"
   [[ -n "$file" ]] || die "could not find a Node.js ${NODE_MAJOR} build for linux-${arch}"
-  log "Downloading $file from nodejs.org (signature verified)"
+  log "Downloading $file from ${base%/latest-*} (signature verified)"
   curl -fsSL "$base/$file" -o "$tmp/$file"
   (cd "$tmp" && grep " $file\$" SHASUMS256.txt | sha256sum -c --quiet -) || die "checksum mismatch for $file"
   rm -rf /usr/local/lib/nodejs && install -d /usr/local/lib/nodejs

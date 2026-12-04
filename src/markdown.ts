@@ -20,7 +20,8 @@ function marks(entity: MessageEntity): Marks | undefined {
     case "pre":
       return ["```" + (entity.language ?? "") + "\n", "\n```"];
     case "text_link":
-      return ["[", `](${entity.url})`];
+      // Parentheses would end the Markdown link early.
+      return ["[", `](${entity.url.replaceAll("(", "%28").replaceAll(")", "%29")})`];
     default:
       return undefined;
   }

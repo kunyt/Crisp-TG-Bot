@@ -282,3 +282,31 @@ describe("Low-severity fixes", () => {
     expect(await bridge.idle(1000)).toBe(true);
   });
 });
+
+describe("Catch-up robustness", () => {
+  it("pages back through long histories and replays everything in order", async () => {
+    const { bridge, crisp, telegram, store } = makeBridge();
+    const now = Date.now();
+    store.setMeta("visitor_delivered_until_ms", String(now - 3_600_000));
+    crisp.conversations = [{ session_id: "s1", updated_at: now }];
+    crisp.history.set("s1", [
+      ...[1, 2].map((i) => ({ from: "user" as const, type: "text" as const, content: `old${i}`, fingerprint: 100 + i, timestamp: now - 86_400_000 + i })),
+      ...[1, 2, 3, 4, 5, 6, 7].map((i) => ({ from: "user" as const, type: "text" as const, content: `m${i}`, fingerprint: i, timestamp: now - 1_800_000 + i * 1000 })),
+    ]);
+    expect(await bridge.catchUp()).toBe(7); // three pages of three
+    const replayed = telegram.texts().at(-1)!.split("\n").map((line) => line.replace(/^.*<\/i> /, ""));
+    expect(replayed).toEqual(["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+  });
+
+  it("still finds recent conversations when Crisp lists them oldest first", async () => {
+    const { bridge, crisp } = makeBridge();
+    const now = Date.now();
+    bridge.store.setMeta("visitor_delivered_until_ms", String(now - 3_600_000));
+    crisp.conversations = [
+      { session_id: "old", updated_at: now - 86_400_000 },
+      { session_id: "s1", updated_at: now },
+    ];
+    crisp.history.set("s1", [{ from: "user", type: "text", content: "hi", fingerprint: 1, timestamp: now - 60_000 }]);
+    expect(await bridge.catchUp()).toBe(1);
+  });
+});

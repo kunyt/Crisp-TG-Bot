@@ -521,7 +521,10 @@ export class Bridge {
       const conversations = await this.crisp.listRecentConversations(page);
       const recent = conversations.filter((c) => (c.updated_at ?? 0) >= since);
       sessionIds.push(...recent.map((c) => c.session_id));
-      if (conversations.length === 0 || recent.length === 0) break;
+      // Only stop early when the list really is newest first; otherwise keep scanning (up to the cap).
+      const first = conversations[0]?.updated_at ?? 0;
+      const newestFirst = first >= (conversations.at(-1)?.updated_at ?? 0);
+      if (conversations.length === 0 || (recent.length === 0 && newestFirst)) break;
       if (page === CATCH_UP_MAX_PAGES) log.warn(`Catch-up stopped after ${page} pages of conversations`);
     }
 
@@ -539,12 +542,14 @@ export class Bridge {
 
   private async missedMessages(sessionId: string, since: number): Promise<VisitorMessage[]> {
     const found = new Map<number, VisitorMessage>();
-    let after = since;
-    for (let i = 0; i < 10; i++) {
-      const messages = await this.crisp.getMessagesAfter(sessionId, after);
-      let newest = after;
+    // Page backwards from the newest message until the page reaches `since`.
+    let before: number | undefined;
+    for (let i = 0; i < 20; i++) {
+      const messages = await this.crisp.getMessagesBefore(sessionId, before);
+      if (messages.length === 0) break;
+      let oldest = Infinity;
       for (const m of messages) {
-        newest = Math.max(newest, m.timestamp ?? 0);
+        oldest = Math.min(oldest, m.timestamp ?? 0);
         if (m.from !== "user" || m.fingerprint === undefined || (m.timestamp ?? 0) < since) continue;
         if (this.store.wasForwarded(sessionId, m.fingerprint)) continue;
         found.set(m.fingerprint, {
@@ -558,8 +563,8 @@ export class Bridge {
           user: m.user,
         });
       }
-      if (messages.length === 0 || newest <= after) break;
-      after = newest;
+      if (oldest < since || (before !== undefined && oldest >= before)) break; // window covered, or no progress
+      before = oldest;
     }
     return [...found.values()].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
   }
