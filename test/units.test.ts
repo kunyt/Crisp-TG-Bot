@@ -1,0 +1,136 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { AutoReplier } from "../src/autoreply.js";
+import { ConfigError, loadConfig } from "../src/config.js";
+import { esc, renderHeader, splitHtml, topicName } from "../src/formatting.js";
+import { KeyedMutex } from "../src/mutex.js";
+import { SessionStore, newSession } from "../src/store.js";
+import { BASE_ENV } from "./fakes.js";
+
+describe("formatting", () => {
+  it("splits escaped text without breaking entities", () => {
+    const text = esc("<".repeat(3000)); // 12000 chars of "&lt;"
+    const chunks = splitHtml(text, 4096);
+    expect(chunks.every((c) => c.length <= 4096)).toBe(true);
+    expect(chunks.join("")).toBe(text);
+    expect(chunks.every((c) => c.startsWith("&lt;") && c.endsWith("&lt;"))).toBe(true);
+  });
+
+  it("prefers newline boundaries", () => {
+    expect(splitHtml(`${"a".repeat(3000)}\n${"b".repeat(3000)}`, 4096)).toEqual(["a".repeat(3000), "b".repeat(3000)]);
+  });
+
+  it("escapes the header and keeps V2Board fields", () => {
+    const html = renderHeader(
+      { email: "x<y>@z", data: { Plan: "Pro", UsedTraffic: "1G", AllTraffic: "10G", "a<b": "c" } },
+      "Bob & Co",
+      "w",
+      "s",
+    );
+    expect(html).toContain("x&lt;y&gt;@z");
+    expect(html).toContain("Bob &amp; Co");
+    expect(html).toContain("1G / 10G");
+    expect(html).toContain("a&lt;b");
+  });
+
+  it("builds topic names with fallback and limit", () => {
+    expect(topicName("", "session_123456")).toBe("访客 123456");
+    expect([...topicName("x".repeat(300), "s")].length).toBe(128);
+  });
+});
+
+describe("AutoReplier", () => {
+  it("applies a per-session cooldown", () => {
+    const r = new AutoReplier({ "你好|Hello": "hi" }, 60);
+    expect(r.match("s1", "HELLO there", 0)).toBe("hi");
+    expect(r.match("s1", "你好", 30)).toBeUndefined();
+    expect(r.match("s2", "你好", 30)).toBe("hi");
+    expect(r.match("s1", "你好", 61)).toBe("hi");
+    expect(r.match("s1", "nothing", 200)).toBeUndefined();
+  });
+});
+
+describe("config", () => {
+  it("reads the original YAML format", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cfg-"));
+    const file = path.join(dir, "config.yml");
+    writeFileSync(
+      file,
+      [
+        'bot: {token: "1:a", groupId: -100}',
+        "crisp: {id: i, key: k, website: w}",
+        "autoreply:",
+        '  "在吗|你好": "欢迎"',
+        'openai: {apiKey: sk, payload: "be nice"}',
+      ].join("\n"),
+    );
+    const cfg = loadConfig(file, {});
+    expect(cfg.bot.groupId).toBe(-100);
+    expect(cfg.autoreply.rules).toEqual({ "在吗|你好": "欢迎" });
+    expect(cfg.openai.apiKey).toBe("sk");
+    expect(cfg.openai.payload).toBe("be nice");
+    expect(cfg.openai.defaultEnabled).toBe(false);
+  });
+
+  it("applies env overrides including the old compose AUTOREPLY format", () => {
+    const cfg = loadConfig(undefined, {
+      ...BASE_ENV,
+      BOT_ADMINS: "1, 2",
+      AUTOREPLY: "\\0  '在吗|你好' : '欢迎'\n\\0  'k1|k2' : 'A'",
+      OPENAI_DEFAULT_ENABLED: "true",
+    });
+    expect(cfg.bot.admins).toEqual([1, 2]);
+    expect(cfg.autoreply.rules).toEqual({ "在吗|你好": "欢迎", "k1|k2": "A" });
+    expect(cfg.openai.defaultEnabled).toBe(true);
+  });
+
+  it("lists every validation problem", () => {
+    expect(() => loadConfig(undefined, { BOT_GROUPID: "5", CONFIG_FILE: "missing.yml" })).toThrow(ConfigError);
+    try {
+      loadConfig(undefined, { BOT_GROUPID: "5", CONFIG_FILE: "missing.yml" });
+    } catch (err) {
+      const message = (err as Error).message;
+      expect(message).toContain("BOT_TOKEN");
+      expect(message).toContain("negative");
+      expect(message).toContain("CRISP_KEY");
+    }
+  });
+});
+
+describe("SessionStore", () => {
+  it("round-trips and keeps topic ids unique", () => {
+    const store = new SessionStore(":memory:");
+    store.save(newSession("a", 10, { nickname: "A" }));
+    store.save(newSession("b", 10, { nickname: "B" }));
+    expect(store.get("a")).toBeUndefined();
+    expect(store.getByTopic(10)?.sessionId).toBe("b");
+    store.update("b", { aiEnabled: true, topicClosed: true });
+    const s = store.get("b")!;
+    expect(s.aiEnabled && s.topicClosed).toBe(true);
+    expect(store.idleSince(s.lastActivity + 1).map((x) => x.sessionId)).toEqual(["b"]);
+  });
+
+  it("persists to disk and reopens", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "db-"));
+    const file = path.join(dir, "sessions.sqlite3");
+    new SessionStore(file).save(newSession("py", 7, { headerMessageId: 8, aiEnabled: true }));
+    const reopened = new SessionStore(file).getByTopic(7)!;
+    expect(reopened).toMatchObject({ sessionId: "py", headerMessageId: 8, aiEnabled: true, topicClosed: false });
+  });
+});
+
+describe("KeyedMutex", () => {
+  it("serializes per key in arrival order and runs keys in parallel", async () => {
+    const mutex = new KeyedMutex();
+    const order: string[] = [];
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    await Promise.all([
+      mutex.run("a", async () => { await sleep(20); order.push("a1"); }),
+      mutex.run("a", async () => { order.push("a2"); }),
+      mutex.run("b", async () => { order.push("b1"); }),
+    ]);
+    expect(order).toEqual(["b1", "a1", "a2"]);
+  });
+});

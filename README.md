@@ -1,0 +1,127 @@
+# Crisp TG Bot
+
+让 [Crisp](https://crisp.chat) 客服系统通过 Telegram 话题群快速回复访客：每个 Crisp 会话对应群里的一个话题，客服在话题里直接回复即可。
+
+## 功能
+
+- 每个 Crisp 会话自动创建一个 TG 话题，置顶访客信息（邮箱、电话、位置、设备、自定义数据，兼容 V2Board 套餐/流量字段）
+- 访客的文字、图片、文件、音频转发到话题；客服在话题内回复文字/图片发回访客
+- 发送成功打 👌 反应，失败在话题内明确提示，不会静默丢消息
+- 可选同步在 Crisp 后台的客服回复到话题，多人协作不丢上下文
+- 关键词自动回复（带冷却），以及兼容 OpenAI 协议的 AI 回复（可配模型、接口地址、上下文轮数）
+- 人工客服回复后自动暂停该会话 AI，避免人机抢答
+- 话题内命令：`/ai` 开关 AI、`/info` 刷新访客信息、`/close` 结束会话并关闭话题
+- Crisp 中标记已解决时自动关闭话题，访客再来消息自动重开；话题被误删会自动重建
+- 可选 `admins` 白名单，仅允许指定 TG 用户回复
+
+## 技术栈
+
+| 部分 | 选型 |
+| --- | --- |
+| 运行时 | Node.js 26 LTS，ESM + TypeScript 7（strict，编译目标 ES2025） |
+| Telegram | [grammY](https://grammy.dev) 1.48，配合 auto-retry 与 throttler 插件处理限流 |
+| Crisp | 官方 [node-crisp-api](https://github.com/crisp-im/node-crisp-api) 12.1，自带 RTM 的鉴权、断线重连与事件类型 |
+| AI | 官方 `openai` SDK 7.69，任何兼容 OpenAI 协议的服务都可用 |
+| 存储 | Node 内置 `node:sqlite`，无原生编译依赖 |
+| 测试 | Vitest 5.1 |
+
+## 部署
+
+### Debian 13（systemd 服务，推荐）
+
+```bash
+git clone https://github.com/kunyt/Crisp-TG-Bot.git && cd Crisp-TG-Bot
+sudo deploy/debian/install.sh
+sudo nano /etc/crisp-tg-bot/config.yml
+sudo systemctl start crisp-tg-bot && journalctl -u crisp-tg-bot -f
+```
+
+脚本会：
+- 从 nodejs.org 下载 Node.js 26 LTS 并校验 SHA256（Debian 13 仓库自带的 Node 20 缺少 `node:sqlite`）；
+- 把程序构建到 `/opt/crisp-tg-bot`；
+- 生成加固过的 `crisp-tg-bot.service`：以临时用户（`DynamicUser`）运行，配置文件仅 root 可读，通过 `LoadCredential` 交给服务，数据保存在 `/var/lib/crisp-tg-bot`；
+- 重复执行即为升级：原地更新代码并重启服务。
+
+额外的环境变量可写在 `/etc/crisp-tg-bot/env`。
+
+### 手动运行（其他系统）
+
+需要 Node.js 26 或更高版本。
+
+```bash
+npm ci
+cp config.yml.example config.yml && nano config.yml
+npm run build && npm start      # 开发时可用 npm run dev
+```
+
+会话数据库默认保存在 `./data/sessions.sqlite3`，请做好备份。
+
+## 配置
+
+所有选项见 [config.yml.example](config.yml.example)。常用环境变量（优先级高于配置文件）：
+
+| 变量 | 说明 |
+| --- | --- |
+| `BOT_TOKEN` / `BOT_GROUPID` | Bot Token 与话题群 ID（`-100` 开头） |
+| `BOT_ADMINS` | 允许回复的 TG 用户 ID，逗号分隔 |
+| `CRISP_ID` / `CRISP_KEY` / `CRISP_WEBSITE` | Crisp 插件 ID、Key 与网站 ID |
+| `CRISP_OPERATOR_NAME` | 访客看到的客服名，`{name}` 替换为 TG 昵称 |
+| `EASYIMAGES_API_URL` / `EASYIMAGES_API_TOKEN` | 图床，用于把客服图片发给访客 |
+| `AUTOREPLY` | YAML 映射：`"关键词1\|关键词2": "回复"` |
+| `OPENAI_APIKEY` / `OPENAI_BASEURL` / `OPENAI_MODEL` | AI 回复 |
+| `OPENAI_DEFAULT_ENABLED` | 新会话是否默认开启 AI（默认 `false`） |
+| `OPENAI_PAYLOAD` | 系统提示词 |
+| `DATA_DIR` / `SESSION_EXPIRE_DAYS` / `LOG_LEVEL` | 数据目录、会话过期天数、日志级别 |
+
+## 准备工作
+
+### 申请 Telegram Bot Token
+
+1. 私聊 [@BotFather](https://t.me/BotFather)，发送 `/newbot`
+2. 设置名字与以 `bot` 结尾的 username，获得形如 `123456789:AAE...` 的 token
+
+### 创建 Telegram 话题群
+
+1. 创建群聊并拉入 Bot
+2. 在群设置中开启话题（Topics），将 Bot 设为管理员，并授予「管理话题」「置顶消息」权限
+
+### 申请 Crisp 插件
+
+1. 注册 [Crisp](https://app.crisp.chat/initiate/signup)，网站 ID 可在 `https://app.crisp.chat/settings/website/<网站ID>/` 中找到
+2. 前往 [Crisp Marketplace](https://marketplace.crisp.chat/)（需单独注册），New Plugin → Private
+3. 申请 Production Token，添加以下读写权限：
+   - `website:conversation:sessions`
+   - `website:conversation:messages`
+   - `website:conversation:states`（`/close` 与自动关闭话题需要）
+4. 保存后获得 ID 与 Key，点击 Install Plugin on Website
+
+## 目录
+
+```
+src/
+├── index.ts       入口与优雅退出
+├── app.ts         组装：校验凭据 → 打开存储 → 订阅 RTM → 启动轮询
+├── config.ts      YAML + 环境变量配置与校验
+├── crisp.ts       官方 SDK 的薄封装（REST + RTM）
+├── bridge.ts      核心转发逻辑（Crisp ⇄ Telegram）
+├── telegram.ts    grammY 处理器：客服回复、/ai /info /close、AI 按钮
+├── store.ts       node:sqlite 会话存储
+├── mutex.ts       按会话串行的 FIFO 锁
+├── ai.ts / autoreply.ts / images.ts / formatting.ts / logger.ts
+test/              Vitest 用例
+deploy/debian/     Debian 13 安装脚本与 systemd 服务
+```
+
+## 开发
+
+```bash
+npm ci
+npm run typecheck
+npm test
+```
+
+CI 在 Node.js 26 上运行类型检查、测试与构建，并在 `debian:trixie` 容器中实际运行安装脚本。
+
+## 许可
+
+MIT

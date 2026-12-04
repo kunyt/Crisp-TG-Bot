@@ -1,0 +1,65 @@
+# 所有配置项都可以用环境变量覆盖，见 README。
+bot:
+  # Bot Token（@BotFather 获取）
+  token: "1234:1234567890abcdef"
+  # 开启了话题（Topics）的超级群 ID，形如 -100xxxxxxxxxx
+  groupId: -1001234567890
+  # 允许回复访客的 TG 用户 ID 列表，留空表示群内所有成员
+  admins: []
+  # 服务器 IPv6 不通时可打开
+  forceIPv4: false
+
+crisp:
+  # 插件 ID / 秘钥 / 网站 ID
+  id: ""
+  key: ""
+  website: ""
+  # 访客看到的客服名称，{name} 会替换为 TG 客服的昵称
+  operatorName: "人工客服"
+  operatorAvatar: ""
+  # 自动回复 / AI 回复使用的名称与头像
+  botName: "智能客服"
+  botAvatar: ""
+  # 把在 Crisp 后台的客服回复同步到 TG 话题
+  mirrorOperatorMessages: true
+  # Crisp 中会话标记为已解决时关闭 TG 话题（访客再发消息会自动重开）
+  closeTopicOnResolve: true
+
+# 可选：客服在 TG 发送的图片先上传到 EasyImages 图床
+easyimages:
+  apiUrl: ""          # 例如 http://127.0.0.1/api/index.php
+  apiToken: ""
+  # markdown：以 ![Image](url) 文本发送（免费版可用）；file：以 Crisp 原生文件消息发送
+  sendAs: markdown
+
+# 关键词自动回复，关键词用 | 分隔；同一会话同一规则在冷却期内只触发一次
+autoreply:
+  cooldown: 600
+  rules:
+    "在吗|你好": "欢迎使用客服系统，请等待客服回复你~"
+
+openai:
+  # 留空则关闭 AI 回复
+  apiKey: ""
+  # 兼容 OpenAI 协议的服务都可以使用，如自建代理、DeepSeek、通义等
+  baseUrl: "https://api.openai.com/v1"
+  model: "gpt-4o-mini"
+  # 新会话是否默认开启 AI 回复
+  defaultEnabled: false
+  # 人工客服回复后自动关闭该会话的 AI 回复，避免人机抢答
+  pauseOnOperatorReply: true
+  # 携带的历史轮数（越多越贵）
+  historySize: 10
+  timeout: 30
+  # 系统提示词
+  payload: |
+    作为简体中文客服，请始终以温柔、耐心的态度回复所有消息，确保每次交互中用户感受到尊重和理解。
+    请仅使用纯文本回复，不得使用其他语言或格式化语法。
+    若无法确定答案，请告知用户稍后会由人工客服跟进，不要编造信息。
+
+app:
+  # 数据目录（SQLite 会话库）
+  dataDir: "./data"
+  # 超过该天数无活动的会话会被遗忘并关闭话题，0 表示永不
+  sessionExpireDays: 30
+  logLevel: INFO

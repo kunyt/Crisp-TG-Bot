@@ -1,0 +1,189 @@
+/**
+ * Typed configuration: config.yml + environment overrides (keys of the original bot are still accepted).
+ */
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import YAML from "yaml";
+
+export class ConfigError extends Error {
+  override name = "ConfigError";
+}
+
+export interface Config {
+  bot: { token: string; groupId: number; admins: number[] };
+  crisp: {
+    id: string;
+    key: string;
+    website: string;
+    /** "{name}" is replaced with the Telegram operator's display name. */
+    operatorName: string;
+    operatorAvatar?: string;
+    botName: string;
+    botAvatar?: string;
+    /** Copy replies typed in the Crisp dashboard into the Telegram topic. */
+    mirrorOperatorMessages: boolean;
+    /** Close the Telegram topic when the conversation is resolved in Crisp. */
+    closeTopicOnResolve: boolean;
+  };
+  openai: {
+    apiKey?: string;
+    baseUrl?: string;
+    model: string;
+    payload: string;
+    defaultEnabled: boolean;
+    pauseOnOperatorReply: boolean;
+    historySize: number;
+    timeoutMs: number;
+  };
+  easyimages: { apiUrl?: string; apiToken?: string; sendAs: "markdown" | "file" };
+  /** "keyword1|keyword2" -> reply */
+  autoreply: { rules: Record<string, string>; cooldownSeconds: number };
+  app: { dataDir: string; sessionExpireDays: number; logLevel: string };
+}
+
+export const databasePath = (cfg: Config) => path.join(cfg.app.dataDir, "sessions.sqlite3");
+export const aiEnabled = (cfg: Config) => Boolean(cfg.openai.apiKey);
+export const imagesEnabled = (cfg: Config) => Boolean(cfg.easyimages.apiUrl && cfg.easyimages.apiToken);
+
+type Env = Record<string, string | undefined>;
+type Section = Record<string, unknown>;
+
+const isEmpty = (v: unknown) => v === undefined || v === null || v === "";
+
+function pick(section: Section, ...names: string[]): unknown {
+  for (const name of names) if (!isEmpty(section[name])) return section[name];
+  return undefined;
+}
+
+function str(value: unknown, fallback = ""): string {
+  return isEmpty(value) ? fallback : String(value).trim();
+}
+
+function optional(value: unknown): string | undefined {
+  return isEmpty(value) ? undefined : String(value).trim();
+}
+
+function bool(value: unknown, fallback: boolean): boolean {
+  if (isEmpty(value)) return fallback;
+  if (typeof value === "boolean") return value;
+  return ["1", "true", "yes", "on", "y"].includes(String(value).trim().toLowerCase());
+}
+
+function int(value: unknown, name: string, fallback?: number): number {
+  if (isEmpty(value)) {
+    if (fallback === undefined) throw new ConfigError(`${name} is required`);
+    return fallback;
+  }
+  const n = Number(String(value).trim());
+  if (!Number.isInteger(n)) throw new ConfigError(`${name} must be an integer, got ${JSON.stringify(value)}`);
+  return n;
+}
+
+function intList(value: unknown): number[] {
+  if (isEmpty(value)) return [];
+  const items = Array.isArray(value) ? value : String(value).split(/[,;]/);
+  return items.map((x) => String(x).trim()).filter(Boolean).map((x) => int(x, "bot.admins"));
+}
+
+function rules(value: unknown): Record<string, string> {
+  if (isEmpty(value)) return {};
+  if (typeof value === "string") {
+    // Environment variable: a YAML/JSON mapping. "\0" prefixes from the old compose example are stripped.
+    const cleaned = value
+      .split(/\r?\n/)
+      .map((line) => line.replaceAll("\\0", "").trim())
+      .join("\n");
+    value = YAML.parse(cleaned) ?? {};
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new ConfigError("autoreply rules must be a mapping of 'keywords' -> 'reply'");
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value)) if (k.trim() && !isEmpty(v)) out[k] = String(v);
+  return out;
+}
+
+export function loadConfig(file?: string, env: Env = process.env): Config {
+  const configFile = file ?? env.CONFIG_FILE ?? "config.yml";
+  let raw: Section = {};
+  if (configFile && existsSync(configFile)) {
+    const parsed: unknown = YAML.parse(readFileSync(configFile, "utf8")) ?? {};
+    if (typeof parsed !== "object" || Array.isArray(parsed)) throw new ConfigError(`${configFile} must contain a mapping`);
+    raw = parsed as Section;
+  }
+  const section = (name: string) => (raw[name] ?? {}) as Section;
+  const bot = section("bot");
+  const crisp = section("crisp");
+  const oai = section("openai");
+  const img = section("easyimages");
+  const auto = section("autoreply");
+  const app = section("app");
+
+  // Old format: autoreply is directly the rule mapping.
+  const newAutoFormat = typeof auto.rules === "object" && auto.rules !== null;
+  const autoRules = newAutoFormat ? auto.rules : auto;
+  const autoCooldown = newAutoFormat ? auto.cooldown : undefined;
+
+  const e = (...names: string[]) => {
+    for (const name of names) if (!isEmpty(env[name])) return env[name];
+    return undefined;
+  };
+
+  const sendAs = str(e("EASYIMAGES_SEND_AS") ?? pick(img, "sendAs"), "markdown").toLowerCase();
+  const cfg: Config = {
+    bot: {
+      token: str(e("BOT_TOKEN") ?? pick(bot, "token")),
+      groupId: int(e("BOT_GROUPID", "BOT_GROUP_ID") ?? pick(bot, "groupId", "group_id"), "bot.groupId"),
+      admins: intList(e("BOT_ADMINS") ?? pick(bot, "admins")),
+    },
+    crisp: {
+      id: str(e("CRISP_ID") ?? pick(crisp, "id")),
+      key: str(e("CRISP_KEY") ?? pick(crisp, "key")),
+      website: str(e("CRISP_WEBSITE") ?? pick(crisp, "website")),
+      operatorName: str(e("CRISP_OPERATOR_NAME") ?? pick(crisp, "operatorName"), "人工客服"),
+      operatorAvatar: optional(e("CRISP_OPERATOR_AVATAR") ?? pick(crisp, "operatorAvatar")),
+      botName: str(e("CRISP_BOT_NAME") ?? pick(crisp, "botName"), "智能客服"),
+      botAvatar: optional(e("CRISP_BOT_AVATAR") ?? pick(crisp, "botAvatar")),
+      mirrorOperatorMessages: bool(e("CRISP_MIRROR_OPERATOR") ?? pick(crisp, "mirrorOperatorMessages"), true),
+      closeTopicOnResolve: bool(e("CRISP_CLOSE_ON_RESOLVE") ?? pick(crisp, "closeTopicOnResolve"), true),
+    },
+    openai: {
+      apiKey: optional(e("OPENAI_APIKEY", "OPENAI_API_KEY") ?? pick(oai, "apiKey", "api_key")),
+      baseUrl: optional(e("OPENAI_BASEURL", "OPENAI_BASE_URL") ?? pick(oai, "baseUrl", "base_url")),
+      model: str(e("OPENAI_MODEL") ?? pick(oai, "model"), "gpt-4o-mini"),
+      payload: str(e("OPENAI_PAYLOAD") ?? pick(oai, "payload")).replaceAll("\\0", "").trim(),
+      defaultEnabled: bool(e("OPENAI_DEFAULT_ENABLED") ?? pick(oai, "defaultEnabled"), false),
+      pauseOnOperatorReply: bool(e("OPENAI_PAUSE_ON_OPERATOR_REPLY") ?? pick(oai, "pauseOnOperatorReply"), true),
+      historySize: int(e("OPENAI_HISTORY_SIZE") ?? pick(oai, "historySize"), "openai.historySize", 10),
+      timeoutMs: Number(e("OPENAI_TIMEOUT") ?? pick(oai, "timeout") ?? 30) * 1000,
+    },
+    easyimages: {
+      apiUrl: optional(e("EASYIMAGES_API_URL", "EasyImages_apiUrl") ?? pick(img, "apiUrl")),
+      apiToken: optional(e("EASYIMAGES_API_TOKEN", "EasyImages_apiToken") ?? pick(img, "apiToken")),
+      sendAs: sendAs as "markdown" | "file",
+    },
+    autoreply: {
+      rules: rules(e("AUTOREPLY") ?? autoRules),
+      cooldownSeconds: int(e("AUTOREPLY_COOLDOWN") ?? autoCooldown, "autoreply.cooldown", 600),
+    },
+    app: {
+      dataDir: str(e("DATA_DIR") ?? pick(app, "dataDir"), "."),
+      sessionExpireDays: int(e("SESSION_EXPIRE_DAYS") ?? pick(app, "sessionExpireDays"), "app.sessionExpireDays", 30),
+      logLevel: str(e("LOG_LEVEL") ?? pick(app, "logLevel"), "info").toLowerCase(),
+    },
+  };
+  validate(cfg);
+  return cfg;
+}
+
+export function validate(cfg: Config): void {
+  const problems: string[] = [];
+  if (!cfg.bot.token.includes(":")) problems.push("bot.token / BOT_TOKEN is missing or malformed");
+  if (cfg.bot.groupId >= 0) problems.push("bot.groupId / BOT_GROUPID must be the negative id of a forum supergroup");
+  for (const name of ["id", "key", "website"] as const) {
+    if (!cfg.crisp[name]) problems.push(`crisp.${name} / CRISP_${name.toUpperCase()} is required`);
+  }
+  if (!["markdown", "file"].includes(cfg.easyimages.sendAs)) problems.push("easyimages.sendAs must be 'markdown' or 'file'");
+  if (cfg.openai.historySize < 0) problems.push("openai.historySize must be >= 0");
+  if (problems.length) throw new ConfigError(`Invalid configuration:\n  - ${problems.join("\n  - ")}`);
+}
