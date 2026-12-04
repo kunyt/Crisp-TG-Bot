@@ -2,6 +2,7 @@
 import { createApp } from "./app.js";
 import { ConfigError, loadConfig } from "./config.js";
 import { createLogger, describeError, setLogLevel } from "./logger.js";
+import { applyNetworkPreferences } from "./network.js";
 
 const log = createLogger("main");
 
@@ -17,6 +18,8 @@ async function main(): Promise<number> {
     throw err;
   }
   setLogLevel(cfg.app.logLevel);
+  applyNetworkPreferences(cfg.bot);
+  if (cfg.bot.forceIPv4) log.info("forceIPv4 is on: connecting over IPv4 only");
 
   let stopping = false;
   const shutdown = async (reason: string, code: number) => {

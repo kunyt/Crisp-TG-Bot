@@ -581,8 +581,12 @@ export class Bridge {
     if (!("answer" in result)) return;
     const lower = result.answer.toLowerCase();
     const blocked = this.cfg.openai.blockedWords.find((word) => lower.includes(word.toLowerCase()));
-    if (blocked) return this.postDraft(session, result.answer, `含屏蔽词「${blocked}」，未自动发送`);
-    if (this.cfg.openai.mode === "draft") return this.postDraft(session, result.answer);
+    if (blocked || this.cfg.openai.mode === "draft") {
+      // Until an operator sends it, the visitor has not seen this answer: keep it out of the
+      // AI's context, or later answers would refer to something the visitor never got.
+      this.ai.retract(sid, result.answer);
+      return this.postDraft(session, result.answer, blocked ? `含屏蔽词「${blocked}」，未自动发送` : undefined);
+    }
     return this.sendAutomatic(session, result.answer, "🤖 AI 回复");
   }
 
@@ -640,6 +644,7 @@ export class Bridge {
       await this.sendToCrisp(draft.sessionId, () =>
         this.crisp.sendText(draft.sessionId, draft.text, this.cfg.crisp.botName, this.cfg.crisp.botAvatar),
       );
+      this.ai?.remember(draft.sessionId, "assistant", draft.text); // now part of the conversation
       this.store.takeDraft(id);
       this.store.touch(draft.sessionId);
       return true;

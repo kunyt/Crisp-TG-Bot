@@ -181,6 +181,16 @@ describe("Visitor delivery", () => {
 });
 
 describe("AI review (M5) and safe links (M1)", () => {
+  it("keeps drafts out of the AI context until they are sent", async () => {
+    const { bridge, ai, telegram } = makeBridge({ env: { OPENAI_DEFAULT_ENABLED: "true" }, ai: true });
+    await bridge.onVisitorMessage(visitor("q"));
+    expect(ai!.retracted).toEqual([["session_abc", "AI:q"]]);
+    expect(ai!.remembered.filter(([, role]) => role === "assistant")).toEqual([]);
+    const id = Number(/send:(\d+)/.exec(JSON.stringify(telegram.lastMarkup))?.[1]);
+    await bridge.sendDraft(id);
+    expect(ai!.remembered.at(-1)).toEqual(["session_abc", "assistant", "AI:q"]);
+  });
+
   it("posts AI answers as drafts and sends them only when approved, once", async () => {
     const { bridge, crisp, telegram, store } = makeBridge({ env: { OPENAI_DEFAULT_ENABLED: "true" }, ai: true });
     await bridge.onVisitorMessage(visitor("能退款吗"));

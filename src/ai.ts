@@ -20,6 +20,8 @@ export type AIResult = { answer: string } | { limited: string } | { failed: true
 
 export interface AIResponderLike {
   remember(sessionId: string, role: "user" | "assistant", content: string): void;
+  /** Take back an answer `reply` added to the history (it was not sent to the visitor). */
+  retract(sessionId: string, answer: string): void;
   forget(sessionId: string): void;
   reply(sessionId: string, content: string): Promise<AIResult>;
 }
@@ -63,6 +65,14 @@ export class AIResponder implements AIResponderLike {
     items.push({ role, content: this.clip(content) });
     this.history.set(sessionId, items.slice(-this.cfg.historySize * 2));
     while (this.history.size > MAX_TRACKED_SESSIONS) this.history.delete(this.history.keys().next().value!);
+  }
+
+  retract(sessionId: string, answer: string): void {
+    const items = this.history.get(sessionId);
+    if (!items) return;
+    const content = this.clip(answer);
+    const index = items.findLastIndex((m) => m.role === "assistant" && m.content === content);
+    if (index !== -1) items.splice(index, 1);
   }
 
   forget(sessionId: string): void {

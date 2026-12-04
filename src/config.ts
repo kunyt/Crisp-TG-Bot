@@ -20,6 +20,8 @@ export interface Config {
     allowAllMembers: boolean;
     /** Visitor details shown in the topic header. */
     headerFields: HeaderField[];
+    /** Connect over IPv4 only (servers with broken IPv6). */
+    forceIPv4: boolean;
   };
   crisp: {
     id: string;
@@ -171,6 +173,7 @@ export function loadConfig(file?: string, env: Env = process.env): Config {
       groupId: int(e("BOT_GROUPID", "BOT_GROUP_ID") ?? pick(bot, "groupId", "group_id"), "bot.groupId"),
       admins: intList(e("BOT_ADMINS") ?? pick(bot, "admins")),
       allowAllMembers: bool(e("BOT_ALLOW_ALL_MEMBERS") ?? pick(bot, "allowAllMembers"), false),
+      forceIPv4: bool(e("BOT_FORCE_IPV4", "FORCE_IPV4") ?? pick(bot, "forceIPv4", "force_ipv4"), false),
       headerFields: (isEmpty(e("BOT_HEADER_FIELDS") ?? pick(bot, "headerFields"))
         ? [...HEADER_FIELDS]
         : strList(e("BOT_HEADER_FIELDS") ?? pick(bot, "headerFields")).map((f) => f.toLowerCase())) as HeaderField[],

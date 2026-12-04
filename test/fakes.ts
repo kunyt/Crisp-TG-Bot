@@ -119,6 +119,10 @@ export class FakeAI implements AIResponderLike {
   remember(sid: string, role: string, content: string) {
     this.remembered.push([sid, role, content]);
   }
+  retracted: [string, string][] = [];
+  retract(sid: string, answer: string) {
+    this.retracted.push([sid, answer]);
+  }
   forget() {}
   /** Answers "AI:<question>" unless a limit reason or a fixed answer is set. */
   limited?: string;

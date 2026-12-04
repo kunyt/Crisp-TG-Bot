@@ -80,6 +80,7 @@ npm run build && npm start      # 开发时可用 npm run dev
 | `BOT_ADMINS` | 允许回复的 TG 用户 ID，逗号分隔；留空为群管理员 |
 | `BOT_ALLOW_ALL_MEMBERS` | `true` 时群内所有成员都能回复（旧版行为，不推荐） |
 | `BOT_HEADER_FIELDS` | 话题顶部展示的访客信息，逗号分隔，见配置示例 |
+| `BOT_FORCE_IPV4` | `true` 时所有连接只走 IPv4（服务器 IPv6 不通时使用） |
 | `CRISP_ID` / `CRISP_KEY` / `CRISP_WEBSITE` | Crisp 插件 ID、Key 与网站 ID |
 | `CRISP_OPERATOR_NAME` | 访客看到的客服名，`{name}` 替换为 TG 昵称 |
 | `EASYIMAGES_API_URL` / `EASYIMAGES_API_TOKEN` | 图床，用于把客服图片发给访客 |

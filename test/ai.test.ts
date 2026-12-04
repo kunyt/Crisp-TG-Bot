@@ -90,3 +90,25 @@ describe("AI limits (M4)", () => {
     expect(second.bodies[0]).not.toHaveProperty("max_tokens");
   });
 });
+
+describe("AI history and drafts", () => {
+  it("retracts an unsent answer from the context", async () => {
+    const limits = loadConfig(undefined, { ...BASE_ENV, OPENAI_APIKEY: "sk" }).openai;
+    const bodies: { messages: { role: string; content: string }[] }[] = [];
+    const client: ChatClient = {
+      chat: {
+        completions: {
+          create: async (body) => {
+            bodies.push(body);
+            return { choices: [{ message: { content: `answer ${bodies.length}` } }] };
+          },
+        },
+      },
+    };
+    const ai = new AIResponder(limits, client);
+    await ai.reply("s", "q1");
+    ai.retract("s", "answer 1"); // the draft was never sent
+    await ai.reply("s", "q2");
+    expect(bodies[1]!.messages.map((m) => m.content)).toEqual(["q1", "q2"]);
+  });
+});

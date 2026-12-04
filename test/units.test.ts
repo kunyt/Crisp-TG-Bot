@@ -291,3 +291,14 @@ describe("config numbers (L8)", () => {
     expect(() => loadConfig(undefined, { ...BASE_ENV, EASYIMAGES_API_URL: "ftp://x" })).toThrow(/apiUrl/);
   });
 });
+
+describe("forceIPv4 config", () => {
+  it("reads the option from YAML and the environment", () => {
+    expect(loadConfig(undefined, BASE_ENV).bot.forceIPv4).toBe(false);
+    expect(loadConfig(undefined, { ...BASE_ENV, BOT_FORCE_IPV4: "true" }).bot.forceIPv4).toBe(true);
+    const dir = mkdtempSync(path.join(tmpdir(), "cfg-"));
+    const file = path.join(dir, "config.yml");
+    writeFileSync(file, 'bot: {token: "1:a", groupId: -100, forceIPv4: true}\ncrisp: {id: i, key: k, website: w}\n');
+    expect(loadConfig(file, {}).bot.forceIPv4).toBe(true);
+  });
+});

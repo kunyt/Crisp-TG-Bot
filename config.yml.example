@@ -12,7 +12,7 @@ bot:
   # 话题顶部展示的访客信息，可删减以减少个人信息暴露：
   # email, phone, subject, location, device, segments, data（自定义数据，如套餐、流量）
   headerFields: [email, phone, subject, location, device, segments, data]
-  # 服务器 IPv6 不通时可打开
+  # 服务器配置了 IPv6 但无法连通时打开：所有连接（Telegram、Crisp、AI、图床）只走 IPv4
   forceIPv4: false
 
 crisp:
