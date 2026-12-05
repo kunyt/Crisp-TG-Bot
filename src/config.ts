@@ -62,6 +62,24 @@ export interface Config {
   easyimages: { apiUrl?: string; apiToken?: string; sendAs: "markdown" | "file" };
   /** "keyword1|keyword2" -> reply */
   autoreply: { rules: Record<string, string>; cooldownSeconds: number };
+  /**
+   * How updates arrive. "polling": the bot connects out to Telegram (long polling) and Crisp
+   * (WebSocket), no inbound port needed. "webhook": Telegram and Crisp push to `publicUrl`, which a
+   * reverse proxy (Nginx) forwards to `listen:port`.
+   */
+  server: {
+    mode: "polling" | "webhook";
+    /** https://bot.example.com (no trailing slash); required in webhook mode. */
+    publicUrl: string;
+    listen: string;
+    port: number;
+    /** Secret Telegram sends in X-Telegram-Bot-Api-Secret-Token; derived from the bot token when empty. */
+    telegramSecret: string;
+    /** Secret part of the Crisp hook URL; derived from the plugin key when empty. */
+    crispPathToken: string;
+    /** Crisp plugin Web Hooks signing secret; when set, every Crisp hook must carry a valid signature. */
+    crispSigningSecret: string;
+  };
   /** timezone: IANA name used for times shown to operators and for the daily AI limit; "" = system. */
   app: { dataDir: string; sessionExpireDays: number; logLevel: string; timezone: string };
 }
@@ -156,6 +174,7 @@ export function loadConfig(file?: string, env: Env = process.env): Config {
   const img = section("easyimages");
   const auto = section("autoreply");
   const app = section("app");
+  const server = section("server");
 
   // Old format: autoreply is directly the rule mapping.
   const newAutoFormat = typeof auto.rules === "object" && auto.rules !== null;
@@ -215,6 +234,15 @@ export function loadConfig(file?: string, env: Env = process.env): Config {
       rules: rules(e("AUTOREPLY") ?? autoRules),
       cooldownSeconds: int(e("AUTOREPLY_COOLDOWN") ?? autoCooldown, "autoreply.cooldown", 600),
     },
+    server: {
+      mode: str(e("SERVER_MODE") ?? pick(server, "mode"), "polling").toLowerCase() as "polling" | "webhook",
+      publicUrl: str(e("SERVER_PUBLIC_URL") ?? pick(server, "publicUrl")).replace(/\/+$/, ""),
+      listen: str(e("SERVER_LISTEN") ?? pick(server, "listen"), "127.0.0.1"),
+      port: int(e("SERVER_PORT", "PORT") ?? pick(server, "port"), "server.port", 3000),
+      telegramSecret: str(e("SERVER_TELEGRAM_SECRET") ?? pick(server, "telegramSecret")),
+      crispPathToken: str(e("SERVER_CRISP_PATH_TOKEN") ?? pick(server, "crispPathToken")),
+      crispSigningSecret: str(e("SERVER_CRISP_SIGNING_SECRET", "CRISP_HOOK_SECRET") ?? pick(server, "crispSigningSecret")),
+    },
     app: {
       dataDir: str(e("DATA_DIR") ?? pick(app, "dataDir"), "."),
       sessionExpireDays: int(e("SESSION_EXPIRE_DAYS") ?? pick(app, "sessionExpireDays"), "app.sessionExpireDays", 30),
@@ -254,6 +282,25 @@ export function validate(cfg: Config): void {
   }
   if (cfg.easyimages.apiUrl && !/^https?:\/\//i.test(cfg.easyimages.apiUrl)) {
     problems.push("easyimages.apiUrl must start with http:// or https://");
+  }
+  if (!["polling", "webhook"].includes(cfg.server.mode)) problems.push("server.mode must be 'polling' or 'webhook'");
+  if (cfg.server.port < 1 || cfg.server.port > 65535) problems.push("server.port must be between 1 and 65535");
+  if (cfg.server.mode === "webhook") {
+    let url: URL | undefined;
+    try {
+      url = new URL(cfg.server.publicUrl);
+    } catch {
+      // reported below
+    }
+    if (!url || url.protocol !== "https:" || url.search || url.hash) {
+      problems.push("server.publicUrl / SERVER_PUBLIC_URL must be the https:// address of this bot (e.g. https://bot.example.com) in webhook mode");
+    }
+  }
+  if (cfg.server.telegramSecret && !/^[A-Za-z0-9_-]{16,256}$/.test(cfg.server.telegramSecret)) {
+    problems.push("server.telegramSecret must be 16-256 characters of A-Z, a-z, 0-9, _ and -");
+  }
+  if (cfg.server.crispPathToken && !/^[A-Za-z0-9_-]{16,128}$/.test(cfg.server.crispPathToken)) {
+    problems.push("server.crispPathToken must be 16-128 characters of A-Z, a-z, 0-9, _ and -");
   }
   const unknown = cfg.bot.headerFields.filter((f) => !(HEADER_FIELDS as readonly string[]).includes(f));
   if (unknown.length) problems.push(`bot.headerFields: unknown ${unknown.join(", ")} (allowed: ${HEADER_FIELDS.join(", ")})`);

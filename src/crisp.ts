@@ -1,4 +1,4 @@
-/** Thin wrapper over the official crisp-api SDK (REST + RTM over WebSockets). */
+/** Thin wrapper over the official crisp-api SDK (REST + RTM over WebSockets or Web Hooks). */
 import {
   Crisp,
   type Conversation,
@@ -63,13 +63,17 @@ export class CrispService implements CrispGateway {
   readonly client = new ObservableCrisp();
   /** When the RTM socket was last seen disconnected (undefined while connected). */
   private disconnectedSince: number | undefined = Date.now();
+  /** Web Hooks mode: events are pushed to our HTTP server and fed in with receiveHook(). */
+  private hooksBound = false;
 
   constructor(
     identifier: string,
     key: string,
     readonly websiteId: string,
+    readonly rtm: "websockets" | "webhooks" = "websockets",
   ) {
     this.client.authenticateTier("plugin", identifier, key);
+    if (rtm === "webhooks") this.client.setRtmMode("webhooks");
   }
 
   /** Fail fast when the plugin credentials or website id are wrong. */
@@ -100,6 +104,13 @@ export class CrispService implements CrispGateway {
       }),
     );
     await Promise.all(bindings);
+    if (this.rtm === "webhooks") {
+      this.hooksBound = true;
+      this.disconnectedSince = undefined;
+      log.info(`Accepting Crisp Web Hooks for: ${Object.keys(handlers).join(", ")}`);
+      onConnect?.(); // catch up on what was sent while the bot was down
+      return;
+    }
     const socket = this.client.socket;
     // The SDK throws from inside this socket event when authentication fails, which would crash
     // the process and restart it forever. Report it instead so the app can exit cleanly.
@@ -133,12 +144,23 @@ export class CrispService implements CrispGateway {
     return this.disconnectedSince === undefined ? 0 : Date.now() - this.disconnectedSince;
   }
 
-  /** Whether the RTM socket is currently connected (events are flowing). */
+  /** Whether events are flowing: the RTM socket is connected, or Web Hooks are being accepted. */
   get connected(): boolean {
-    return Boolean(this.client.socket?.connected);
+    return this.rtm === "webhooks" ? this.hooksBound : Boolean(this.client.socket?.connected);
+  }
+
+  /**
+   * Feed one Web Hook payload ({website_id, event, data, timestamp}) to the listeners. Events we
+   * do not listen to are ignored. Returns an Error when the payload is malformed or the listeners
+   * are not bound yet (the HTTP layer then asks Crisp to retry).
+   */
+  receiveHook(body: Record<string, unknown>): Error | null {
+    if (!this.hooksBound) return new Error("Crisp hooks are not bound yet");
+    return this.client.receiveHook(body) ?? null;
   }
 
   close(): void {
+    this.hooksBound = false;
     this.client.socket?.disconnect();
   }
 

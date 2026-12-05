@@ -55,3 +55,25 @@ jobs:
           test "$(stat -c %U /opt/crisp-tg-bot/dist/index.js)" = root
       - name: Unit tests with the installed Node.js
         run: npm ci --no-audit --no-fund && npm test
+      - name: Site (webhook) mode writes a valid Nginx vhost
+        shell: bash
+        run: |
+          apt-get install -y -qq --no-install-recommends nginx openssl >/dev/null
+          site=/www/wwwroot/bot.example.test
+          vhost=/etc/nginx/conf.d/bot.example.test.conf
+          bash deploy/debian/install.sh --skip-service --domain bot.example.test \
+            --nginx-bin /usr/sbin/nginx --nginx-vhost "$vhost" \
+            --ssl-cert /etc/ssl/bot.crt --ssl-key /etc/ssl/bot.key --port 3100
+          test -f "$site/app/dist/index.js"
+          test "$(stat -c %a "$site/config.yml")" = 600
+          test "$(stat -c %U:%a "$site/data")" = crisp-tg-bot:700
+          grep -q 'proxy_pass http://127.0.0.1:3100;' "$vhost"
+          if grep -q 'listen 443' "$vhost"; then echo "HTTPS without a certificate"; exit 1; fi
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=bot.example.test \
+            -keyout /etc/ssl/bot.key -out /etc/ssl/bot.crt 2>/dev/null
+          # Upgrading only needs the domain: the other settings were saved by the first run.
+          bash deploy/debian/install.sh --skip-service --domain bot.example.test
+          grep -q 'listen 443 ssl;' "$vhost"
+          grep -q 'proxy_pass http://127.0.0.1:3100;' "$vhost"
+          /usr/sbin/nginx -t
+          test -f "$site/app.prev/dist/index.js"
