@@ -155,7 +155,15 @@ export async function handleRequest(h: WebhookHandlers, req: IncomingMessage, re
     }
     return reply(res, result === "busy" ? 503 : 200);
   } catch (err) {
-    if (err instanceof HttpError) return reply(res, err.status, err.message);
+    if (err instanceof HttpError) {
+      if (err.status === 413) {
+        // The client may still be sending: discard the rest (Nginx caps it at 2 MB) so it gets
+        // the answer, and close the connection afterwards.
+        res.setHeader("connection", "close");
+        req.resume();
+      }
+      return reply(res, err.status, err.message);
+    }
     log.error(`Webhook request failed: ${describeError(err)}`, err);
     return reply(res, 500);
   }
@@ -190,6 +198,8 @@ export function createWebhookServer(h: WebhookHandlers): WebhookServer {
         if (!server.listening) return resolve();
         server.close(() => resolve());
         server.closeIdleConnections();
+        // Requests are answered within milliseconds; anything still open after this is stuck.
+        setTimeout(() => server.closeAllConnections(), 2000).unref();
       }),
   };
 }
