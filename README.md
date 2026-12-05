@@ -35,193 +35,217 @@
 
 部署前请先完成下文「准备工作」：拿到 Bot Token、建好开启话题的群（Bot 是管理员），并在 Crisp 安装好插件。
 
-有两种部署方式，用同一个安装脚本：
+### 环境要求
 
-| | 轮询模式（默认） | 站点模式（`--domain`） |
-| --- | --- | --- |
-| 收消息方式 | 机器人主动连接 Telegram（长轮询）和 Crisp（WebSocket） | Telegram 和 Crisp 把消息推送（Webhook）到你的域名 |
-| 需要 | 能访问外网即可，不开放端口 | 域名解析到服务器、Nginx、HTTPS 证书 |
-| 目录 | `/opt`、`/etc`、`/var/lib` | `/www/wwwroot/<域名>`、`/data/wwwlogs`，与 OneinStack 一致，均可用参数修改 |
-| 适合 | 单独的机器人服务器 | 已有 OneinStack / LNMP 环境、想像普通站点一样管理 |
+| 项目 | 要求 |
+| --- | --- |
+| 系统 | 使用 systemd 的 Linux（Debian、Ubuntu、Rocky 等），systemd 247 或更高 |
+| Node.js | 26 或更高（需要内置的 `node:sqlite`；Debian 13 仓库里的 Node 20 不够用），带 npm |
+| Git | 用于下载和更新代码 |
+| 网络 | 能访问 `api.telegram.org`、`api.crisp.chat`，以及所用的 AI 接口和图床 |
+| Webhook 模式另需 | 解析到服务器的域名、Nginx（如 OneinStack 自带的）、该域名的 HTTPS 证书 |
 
-站点模式下 Crisp 推送失败会自动重试，不依赖一条长连接；两种模式在程序启动时都会从 Crisp 补发停机期间的访客消息。
+收消息有两种方式，在 `config.yml` 的 `server.mode` 中选择：
 
-### Debian 13：轮询模式
+- **webhook**：Telegram 和 Crisp 把消息推送到你的域名，由 Nginx 转发给机器人。像普通站点一样管理；Crisp 推送失败会自动重试。
+- **polling**（默认）：机器人主动连接 Telegram（长轮询）和 Crisp（WebSocket），不需要域名、Nginx 和证书。
 
-**首次安装**
+两种方式在启动时都会从 Crisp 补发停机期间的访客消息。下面的步骤按 webhook 模式、OneinStack 的目录习惯来写，示例域名是 `bot.example.com`，请换成自己的。使用 polling 模式时跳过第 6、8 步。
 
-```bash
-sudo apt-get install -y git
-git clone https://github.com/kunyt/Crisp-TG-Bot.git && cd Crisp-TG-Bot
-sudo deploy/debian/install.sh                 # 安装 Node.js、构建程序、注册服务
-sudo nano /etc/crisp-tg-bot/config.yml        # 填写 Token、群 ID、Crisp 插件信息
-sudo systemctl start crisp-tg-bot
-journalctl -u crisp-tg-bot -f                 # 查看日志
-```
+| 内容 | 位置 |
+| --- | --- |
+| 程序、配置、数据 | `/www/wwwroot/bot.example.com/`（`config.yml`、`data/`） |
+| 日志 | `/data/wwwlogs/bot.example.com_bot.log`（程序）、`bot.example.com_nginx.log`（访问） |
+| Nginx 站点配置 | `/usr/local/nginx/conf/vhost/bot.example.com.conf` |
+| 证书 | `/usr/local/nginx/conf/ssl/bot.example.com.crt` / `.key` |
 
-启动成功后，日志里依次出现 `Crisp credentials verified`、`Logged in to Telegram`、`Crisp RTM connected`、`Telegram polling started`。随后在网站上用访客身份发一条消息，确认群里自动建了话题；在话题里回复一条，确认访客能收到。
+### 安装步骤
 
-安装脚本会：
-- 从 nodejs.org 下载 Node.js 26 LTS，先校验发布者 GPG 签名（公钥取自 GitHub 上的 nodejs/release-keys），再校验 SHA256。Debian 13 仓库自带的 Node 20 缺少 `node:sqlite`，所以不能用；
-- 以 `nobody` 用户、禁用依赖安装脚本（`--ignore-scripts`）在 `/opt/crisp-tg-bot.new` 构建，成功后才替换 `/opt/crisp-tg-bot`；
-- 生成加固过的 `crisp-tg-bot.service`：以临时用户（`DynamicUser`）运行，配置文件仅 root 可读，通过 `LoadCredential` 交给服务；数据保存在 `/var/lib/crisp-tg-bot`。
+以下命令都用 root 执行。
 
-**升级**
+**1. 创建运行用户**
 
-```bash
-cd Crisp-TG-Bot && git pull
-sudo deploy/debian/install.sh
-```
-
-再次运行脚本就是升级，配置文件不会被覆盖：
-- 新版本构建成功后才替换，旧版本保留在 `/opt/crisp-tg-bot.prev`；
-- 构建失败时，正在运行的版本不受影响；
-- 重启后 15 秒内服务没能稳定运行，会自动回滚到旧版本。
-
-升级前请看一眼 [docs/AUDIT.md](docs/AUDIT.md) 末尾的「升级注意事项」。从 3.0 早期版本升级时要注意两点：默认只有群管理员能回复访客；AI 默认先生成草稿，客服确认后才发送。
-
-**回滚**
+机器人用单独的系统用户运行，不要和 PHP 站点共用 `www` 用户：
 
 ```bash
-sudo deploy/debian/install.sh --rollback
+useradd --system --no-create-home --shell /usr/sbin/nologin crisp-tg-bot
 ```
 
-在当前版本和 `/opt/crisp-tg-bot.prev` 之间切换，并重启服务。
+**2. 下载代码并构建**
 
-**服务管理**
+```bash
+git clone https://github.com/kunyt/Crisp-TG-Bot.git /www/wwwroot/bot.example.com
+cd /www/wwwroot/bot.example.com
+npm ci --ignore-scripts
+npm run build
+```
+
+`--ignore-scripts` 禁止依赖包在安装时执行脚本（以 root 安装时更安全，本项目也不需要）。npm 下载慢时，可以先执行 `npm config set registry https://registry.npmmirror.com`。
+
+**3. 填写配置**
+
+```bash
+cp config.yml.example config.yml
+chmod 600 config.yml
+nano config.yml
+```
+
+除了 Token、群 ID、Crisp 插件信息，还要修改 `server` 部分：
+
+```yaml
+server:
+  mode: webhook
+  publicUrl: "https://bot.example.com"
+  listen: "127.0.0.1"
+  port: 3000            # 本机端口，不能和其他程序冲突，与第 6 步的 Nginx 配置一致
+  crispSigningSecret: "" # 第 8 步获取后填写
+```
+
+配置文件只需要 root 能读：服务启动时由 systemd 交给机器人。
+
+**4. 创建数据和日志目录**
+
+```bash
+install -d -m 700 -o crisp-tg-bot -g crisp-tg-bot /www/wwwroot/bot.example.com/data
+install -d -m 755 /data/wwwlogs
+# 日志中会出现 Crisp 推送地址，只让 root 和 adm 组可读
+install -m 640 -g adm /dev/null /data/wwwlogs/bot.example.com_bot.log
+```
+
+**5. 注册 systemd 服务**
+
+```bash
+cp deploy/crisp-tg-bot.service /etc/systemd/system/crisp-tg-bot.service
+nano /etc/systemd/system/crisp-tg-bot.service   # 把 bot.example.com 换成你的目录名；确认 node 路径（command -v node）
+systemctl daemon-reload
+systemctl enable --now crisp-tg-bot
+```
+
+在同一台服务器上装多份时，每份用不同的目录、端口和服务名（例如 `crisp-tg-bot-shop.service`）。
+
+**6. 配置 Nginx 和证书**
+
+先申请证书。用 OneinStack 的 `vhost.sh` 申请过的，证书已经在上面表格中的位置。也可以用 acme.sh 申请：
+
+```bash
+mkdir -p /www/wwwroot/bot.example.com/public
+~/.acme.sh/acme.sh --issue -d bot.example.com -w /www/wwwroot/bot.example.com/public
+~/.acme.sh/acme.sh --install-cert -d bot.example.com \
+  --key-file /usr/local/nginx/conf/ssl/bot.example.com.key \
+  --fullchain-file /usr/local/nginx/conf/ssl/bot.example.com.crt \
+  --reloadcmd '/usr/local/nginx/sbin/nginx -s reload'
+```
+
+acme.sh 的 webroot 验证需要 80 端口上已经有这个域名的站点。如果还没有，先只放入示例配置中的第一个 `server`（80 端口）块，申请到证书后再放入完整配置。
+
+然后写入站点配置：
+
+```bash
+cp deploy/nginx.conf.example /usr/local/nginx/conf/vhost/bot.example.com.conf
+nano /usr/local/nginx/conf/vhost/bot.example.com.conf   # 替换域名、目录、证书路径和端口
+/usr/local/nginx/sbin/nginx -t && /usr/local/nginx/sbin/nginx -s reload
+```
+
+这个站点只做反向代理，不对外提供站点目录中的任何文件（只有申请证书用的 `public/.well-known/acme-challenge`）。
+
+**7. 查看日志**
+
+```bash
+tail -f /data/wwwlogs/bot.example.com_bot.log
+```
+
+webhook 模式下，启动成功后日志里依次出现 `Crisp credentials verified`、`Logged in to Telegram`、`Accepting Crisp Web Hooks`、`Webhook server listening`、`Telegram webhook set to`。polling 模式则是 `Crisp RTM connected`、`Telegram polling started`。
+
+Telegram 的推送地址由程序自动设置为 `https://bot.example.com/telegram`，并用由 Token 派生的密钥校验，不需要手动操作。如果 Telegram 推送失败（证书或域名解析有问题），程序每 10 分钟检查一次，并在日志中写出 Telegram 返回的错误。也可以访问 `https://bot.example.com/healthz`，确认 Nginx 能转发到机器人（返回 `ok`）。
+
+**8. 在 Crisp 设置推送地址**
+
+```bash
+grep 'Crisp Web Hook URL' /data/wwwlogs/bot.example.com_bot.log | tail -1
+```
+
+打开 [Crisp Marketplace](https://marketplace.crisp.chat/) 中你的插件，在 Web Hooks 设置中为 Production 添加这个地址，并勾选以下事件：
+
+- `message:send`、`message:received`、`session:set_state`
+- `session:set_email`、`session:set_phone`、`session:set_nickname`、`session:set_subject`、`session:set_data`、`session:set_segments`
+
+再把插件 Web Hooks 的签名密钥（signing secret）填到 `config.yml` 的 `server.crispSigningSecret`，执行 `systemctl restart crisp-tg-bot`。填写之后，签名不对的请求一律拒绝。
+
+**9. 测试**
+
+在网站上用访客身份发一条消息，确认群里自动建了话题；在话题里回复一条，确认访客能收到。
+
+**10. 日志轮转**
+
+OneinStack 自带的轮转规则只处理 `*nginx.log`。程序日志需要另外添加 `/etc/logrotate.d/crisp-tg-bot`：
+
+```
+/data/wwwlogs/bot.example.com_bot.log {
+  daily
+  rotate 14
+  missingok
+  notifempty
+  compress
+  delaycompress
+  copytruncate
+  create 0640 root adm
+}
+```
+
+### 升级
+
+```bash
+cd /www/wwwroot/bot.example.com
+git pull
+npm ci --ignore-scripts
+npm run build
+systemctl restart crisp-tg-bot
+tail -f /data/wwwlogs/bot.example.com_bot.log
+```
+
+升级前请看一眼 [docs/AUDIT.md](docs/AUDIT.md) 末尾的「升级注意事项」。从 3.0 早期版本升级时要注意两点：默认只有群管理员能回复访客；AI 默认先生成草稿，客服确认后才发送。之前用一键安装脚本部署（程序在 `/opt/crisp-tg-bot`）的，迁移方法也在那里。
+
+**回滚到上一个版本**
+
+```bash
+cd /www/wwwroot/bot.example.com
+git log --oneline -5           # 找到要回到的版本
+git checkout <版本号>
+npm ci --ignore-scripts && npm run build
+systemctl restart crisp-tg-bot
+```
+
+回到最新版本时执行 `git checkout main && git pull`，然后重新构建。
+
+### 服务管理
 
 | 操作 | 命令 |
 | --- | --- |
 | 查看状态 | `systemctl status crisp-tg-bot` |
-| 查看日志 | `journalctl -u crisp-tg-bot -f`（最近一小时：`journalctl -u crisp-tg-bot --since -1h`） |
-| 修改配置后生效 | `sudo systemctl restart crisp-tg-bot` |
-| 停止 / 禁止开机启动 | `sudo systemctl stop crisp-tg-bot` / `sudo systemctl disable crisp-tg-bot` |
+| 查看日志 | `tail -f /data/wwwlogs/bot.example.com_bot.log`（删掉服务文件中的日志两行时用 `journalctl -u crisp-tg-bot -f`） |
+| 修改配置后生效 | `systemctl restart crisp-tg-bot` |
+| 停止 / 禁止开机启动 | `systemctl stop crisp-tg-bot` / `systemctl disable crisp-tg-bot` |
 
 退出码说明：
-- **退出码 1**：运行中出现致命错误，systemd 会自动重启。例如 Telegram 轮询停止（Token 被吊销、同一个 Bot 在别处也在运行），或者与 Crisp 实时通道断开超过 5 分钟。
-- **退出码 2**：配置错误，不会自动重启。例如缺少必填项、Crisp 插件密钥失效、数据库来自更新的版本。请按日志提示修正后执行 `sudo systemctl start crisp-tg-bot`。
+- **退出码 1**：运行中出现致命错误，systemd 会自动重启。例如 Telegram 轮询停止（Token 被吊销、同一个 Bot 在别处也在运行），或者 polling 模式下与 Crisp 实时通道断开超过 5 分钟。
+- **退出码 2**：配置错误，不会自动重启。例如缺少必填项、Crisp 插件密钥失效、端口被占用、数据库来自更新的版本。请按日志提示修正后执行 `systemctl start crisp-tg-bot`。
 
-额外的环境变量可以写在 `/etc/crisp-tg-bot/env`，每行一个 `KEY=value`，优先级高于配置文件。这个文件里如果放了 Token 或密钥，请执行 `sudo chmod 600 /etc/crisp-tg-bot/env`。
+同一份数据只能有一个实例在运行：服务运行时，不要再在同一个目录手动执行 `npm start`。第二个实例会因为数据库被占用而拒绝启动，避免每条访客消息被转发两次。
 
-同一份数据只能有一个实例在运行：服务运行时，不要再在同一个数据目录上手动执行 `npm start`。第二个实例会因为数据库被占用而拒绝启动，避免每条访客消息被转发两次。
+服务器配置了 IPv6 但不通时，在配置中设置 `bot.forceIPv4: true`。
 
-**网络受限的服务器**
-- 服务器配置了 IPv6 但不通：在配置里设置 `bot.forceIPv4: true`。
-- 访问 nodejs.org、GitHub 或 npm 困难：可以指定镜像，签名校验照常进行，只是换了下载来源。`sudo` 默认会清空环境变量，所以要用 `sudo env ...` 传入：
-
-  ```bash
-  sudo env NODE_MIRROR=https://npmmirror.com/mirrors/node \
-       NODE_RELEASE_KEYS_URL=https://<可访问的地址>/pubring.kbx \
-       npm_config_registry=https://registry.npmmirror.com \
-       deploy/debian/install.sh
-  ```
+**切换模式**：修改 `server.mode` 后重启即可。从 webhook 改回 polling 时，程序会自动取消 Telegram 的推送地址；Crisp 插件中的推送地址可以删掉。
 
 **卸载**
 
 ```bash
-sudo systemctl disable --now crisp-tg-bot
-sudo rm -rf /opt/crisp-tg-bot /opt/crisp-tg-bot.prev /etc/systemd/system/crisp-tg-bot.service /etc/crisp-tg-bot
-sudo systemctl daemon-reload
-# 数据（会话库与备份）在 /var/lib/private/crisp-tg-bot，确认不再需要后再删除
-```
-
-### Debian 13：站点模式（域名 + Webhook，适合 OneinStack 环境）
-
-**首次安装**
-
-1. 把域名（例如 `bot.example.com`）解析到服务器，确认 Nginx 已在运行（OneinStack 装在 `/usr/local/nginx`）。
-2. 安装：
-
-   ```bash
-   sudo apt-get install -y git
-   git clone https://github.com/kunyt/Crisp-TG-Bot.git && cd Crisp-TG-Bot
-   sudo deploy/debian/install.sh --domain bot.example.com
-   ```
-
-   默认的位置如下，都可以用参数修改：
-
-   | 内容 | 默认位置 | 参数 |
-   | --- | --- | --- |
-   | 程序、配置、数据 | `/www/wwwroot/bot.example.com/`（`app/`、`config.yml`、`data/`） | `--dir` |
-   | 日志 | `/data/wwwlogs/bot.example.com_bot.log`（程序）、`bot.example.com_nginx.log`（访问） | `--log-dir` |
-   | Nginx 站点配置 | `/usr/local/nginx/conf/vhost/bot.example.com.conf` | `--nginx-vhost` |
-   | 证书 | `/usr/local/nginx/conf/ssl/bot.example.com.crt` / `.key`（OneinStack 的位置） | `--ssl-cert` / `--ssl-key` |
-   | 本机监听端口 | `127.0.0.1:3000`（只监听本机，由 Nginx 转发） | `--port` |
-   | 服务名 | `crisp-tg-bot-bot.example.com` | `--name` |
-
-   其他参数：`--nginx-bin` 指定 nginx 程序，`--no-nginx` 不写 Nginx 配置（自己配置反向代理），`--user` 指定运行服务的系统用户（默认 `crisp-tg-bot`）。完整说明：`deploy/debian/install.sh --help`。
-
-3. 申请证书。如果证书已经在上表的位置（例如用 OneinStack 的 `vhost.sh` 申请过），跳过这一步。否则脚本会先写一个只有 HTTP 的站点配置，并打印 acme.sh 的申请命令，类似：
-
-   ```bash
-   ~/.acme.sh/acme.sh --issue -d bot.example.com -w /www/wwwroot/bot.example.com/public
-   ~/.acme.sh/acme.sh --install-cert -d bot.example.com \
-     --key-file /usr/local/nginx/conf/ssl/bot.example.com.key \
-     --fullchain-file /usr/local/nginx/conf/ssl/bot.example.com.crt \
-     --reloadcmd '/usr/local/nginx/sbin/nginx -s reload'
-   sudo deploy/debian/install.sh --domain bot.example.com   # 再运行一次，改为 HTTPS 配置
-   ```
-
-4. 填写配置并启动：
-
-   ```bash
-   sudo nano /www/wwwroot/bot.example.com/config.yml   # Token、群 ID、Crisp 插件信息
-   sudo systemctl start crisp-tg-bot-bot.example.com
-   tail -f /data/wwwlogs/bot.example.com_bot.log
-   ```
-
-   配置文件里的 `server` 部分不用改：模式、域名和端口由服务自动传入。
-
-5. 在 Crisp 设置推送地址。日志中会打印一行 `Crisp Web Hook URL ...`：
-
-   ```bash
-   sudo grep 'Crisp Web Hook URL' /data/wwwlogs/bot.example.com_bot.log | tail -1
-   ```
-
-   打开 [Crisp Marketplace](https://marketplace.crisp.chat/) 中你的插件，在 Web Hooks 设置里为 Production 添加这个地址，勾选事件 `message:send`、`message:received`、`session:set_state`、`session:set_email`、`session:set_phone`、`session:set_nickname`、`session:set_subject`、`session:set_data`、`session:set_segments`。再把插件 Web Hooks 的签名密钥（signing secret）填到 `config.yml` 的 `server.crispSigningSecret`，然后重启服务。填了之后，没有正确签名的请求一律拒绝。
-
-   Telegram 的推送地址由程序自动设置为 `https://bot.example.com/telegram`，并用由 Token 派生的密钥校验，不需要手动操作。
-
-启动成功后，日志里依次出现 `Crisp credentials verified`、`Logged in to Telegram`、`Accepting Crisp Web Hooks`、`Webhook server listening`、`Telegram webhook set to`。之后按轮询模式的方法测试一遍收发。如果 Telegram 推送失败（证书或解析有问题），程序每 10 分钟检查一次，并在日志里给出 Telegram 返回的错误。
-
-**升级、回滚和管理**
-
-```bash
-cd Crisp-TG-Bot && git pull
-sudo deploy/debian/install.sh --domain bot.example.com              # 升级
-sudo deploy/debian/install.sh --domain bot.example.com --rollback   # 回滚
-```
-
-首次安装时用的参数保存在 `/etc/crisp-tg-bot/sites/<域名>.conf`，以后只需要带 `--domain`。升级的方式和轮询模式一样：构建成功才替换，旧版本保存在 `app.prev/`，重启后 15 秒内服务不稳定或 `http://127.0.0.1:端口/healthz` 不响应就自动回滚。站点配置每次都会重新生成，`nginx -t` 不通过时恢复原来的配置。
-
-服务管理命令与轮询模式相同，把服务名换成 `crisp-tg-bot-<域名>`；日志在 `/data/wwwlogs/<域名>_bot.log`（每天轮转，保留 14 天，只有 root 和 adm 组可读，因为里面有 Crisp 推送地址），额外的环境变量写在站点目录下的 `env` 文件。同一台服务器可以用不同的域名和端口安装多份。
-
-**从轮询模式改为站点模式**
-
-```bash
-sudo systemctl disable --now crisp-tg-bot
-sudo deploy/debian/install.sh --domain bot.example.com
-sudo cp /etc/crisp-tg-bot/config.yml /www/wwwroot/bot.example.com/config.yml
-sudo cp /var/lib/private/crisp-tg-bot/sessions.sqlite3 /www/wwwroot/bot.example.com/data/
-sudo chown crisp-tg-bot: /www/wwwroot/bot.example.com/data/sessions.sqlite3
-sudo systemctl start crisp-tg-bot-bot.example.com
-```
-
-然后按上面第 5 步设置 Crisp 推送地址。改回轮询模式时，停掉站点服务、启动原来的服务即可，程序会自动取消 Telegram 的推送地址。
-
-**卸载**
-
-```bash
-sudo systemctl disable --now crisp-tg-bot-bot.example.com
-sudo rm -f /etc/systemd/system/crisp-tg-bot-bot.example.com.service /etc/logrotate.d/crisp-tg-bot-bot.example.com \
-  /usr/local/nginx/conf/vhost/bot.example.com.conf /etc/crisp-tg-bot/sites/bot.example.com.conf
-sudo systemctl daemon-reload && sudo /usr/local/nginx/sbin/nginx -s reload
+systemctl disable --now crisp-tg-bot
+rm -f /etc/systemd/system/crisp-tg-bot.service /etc/logrotate.d/crisp-tg-bot /usr/local/nginx/conf/vhost/bot.example.com.conf
+systemctl daemon-reload && /usr/local/nginx/sbin/nginx -s reload
 # 程序、配置和数据在 /www/wwwroot/bot.example.com，确认不再需要后再删除
 ```
 
-### 手动运行（其他系统）
-
-需要 Node.js 26 或更高版本。
+### 手动运行（开发或临时测试）
 
 ```bash
 npm ci
@@ -229,23 +253,24 @@ cp config.yml.example config.yml && nano config.yml
 npm run build && npm start      # 开发时可用 npm run dev
 ```
 
-数据默认保存在 `./data`（会话库 `sessions.sqlite3` 和每日备份 `backups/`），可以用 `DATA_DIR` 修改。程序退出后不会自动重启，请交给 systemd、pm2 等进程管理工具，并按上面的退出码约定处理：1 需要重启，2 不要重启。
+数据默认保存在 `./data`，可以用 `DATA_DIR` 修改。程序退出后不会自动重启，长期运行请使用上面的 systemd 服务。
 
 ### 备份
 
-程序每天把数据库完整备份到数据目录下的 `backups/sessions-日期.sqlite3`，保留最近 7 份；轮询模式部署时位于 `/var/lib/crisp-tg-bot/backups/`，站点模式位于 `/www/wwwroot/<域名>/data/backups/`。备份用 SQLite 的 `VACUUM INTO` 生成，运行中也是一致的。请不要直接复制正在使用的 `sessions.sqlite3`，WAL 模式下可能得到不完整的副本。
+程序每天把数据库完整备份到数据目录下的 `backups/sessions-日期.sqlite3`（即 `/www/wwwroot/bot.example.com/data/backups/`），保留最近 7 份。备份用 SQLite 的 `VACUUM INTO` 生成，运行中也是一致的。请不要直接复制正在使用的 `sessions.sqlite3`，WAL 模式下可能得到不完整的副本。
 
-从备份恢复（轮询模式；站点模式把目录换成 `/www/wwwroot/<域名>/data`、服务名换成 `crisp-tg-bot-<域名>`，最后执行 `sudo chown crisp-tg-bot: sessions.sqlite3`）：
+从备份恢复：
 
 ```bash
-sudo systemctl stop crisp-tg-bot
-cd /var/lib/crisp-tg-bot
-sudo cp backups/sessions-2026-12-04.sqlite3 sessions.sqlite3   # 换成要恢复的日期
-sudo rm -f sessions.sqlite3-wal sessions.sqlite3-shm
-sudo systemctl start crisp-tg-bot                              # systemd 会自动修正文件属主
+systemctl stop crisp-tg-bot
+cd /www/wwwroot/bot.example.com/data
+cp backups/sessions-2026-12-04.sqlite3 sessions.sqlite3   # 换成要恢复的日期
+rm -f sessions.sqlite3-wal sessions.sqlite3-shm
+chown crisp-tg-bot:crisp-tg-bot sessions.sqlite3
+systemctl start crisp-tg-bot
 ```
 
-数据库带有结构版本号：回滚到旧版程序时如果数据库已被新版升级，程序会拒绝启动并提示，而不是写坏数据。
+数据库带有结构版本号：回滚到旧版程序时，如果数据库已被新版升级，程序会拒绝启动并提示，而不是写坏数据。
 
 ## 配置
 
@@ -270,7 +295,7 @@ sudo systemctl start crisp-tg-bot                              # systemd 会自�
 | `OPENAI_SESSION_HOURLY_LIMIT` / `OPENAI_DAILY_LIMIT` | 每会话每小时 / 全局每天的 AI 调用上限，0 为不限 |
 | `OPENAI_PAYLOAD` | 系统提示词 |
 | `DATA_DIR` / `SESSION_EXPIRE_DAYS` / `LOG_LEVEL` | 数据目录、会话过期天数、日志级别 |
-| `SERVER_MODE` | `polling`（默认）或 `webhook`；站点模式安装时自动设置 |
+| `SERVER_MODE` | `polling`（默认）或 `webhook` |
 | `SERVER_PUBLIC_URL` / `SERVER_LISTEN` / `SERVER_PORT` | Webhook 模式的对外 https 地址、本机监听地址（默认 `127.0.0.1`）与端口（默认 3000） |
 | `SERVER_CRISP_SIGNING_SECRET` | Crisp 插件 Web Hooks 签名密钥 |
 | `APP_TIMEZONE` | 时区，如 `Asia/Shanghai`；补发消息的原时间和 AI 每日上限按它计算，留空用服务器时区 |
@@ -322,7 +347,7 @@ src/
 ├── mutex.ts       按会话串行的 FIFO 锁
 ├── ai.ts / autoreply.ts / images.ts / formatting.ts / logger.ts
 test/              Vitest 用例
-deploy/debian/     Debian 13 安装脚本：systemd 服务，站点模式另生成 Nginx 配置
+deploy/           systemd 服务与 Nginx 站点配置示例
 ```
 
 ## 开发
@@ -333,7 +358,7 @@ npm run typecheck
 npm test
 ```
 
-CI 在 Node.js 26 上检查运行时依赖漏洞（`npm run audit`）、运行类型检查、测试与构建，并在 `debian:trixie` 容器中实际运行安装脚本（含升级与回滚目录检查；站点模式生成的 Nginx 配置用 `nginx -t` 校验）。CI 中的 Actions 固定到具体提交，由 Dependabot 每周提交更新。
+CI 在 Node.js 26 上检查运行时依赖漏洞（`npm run audit`）、运行类型检查、测试与构建，并用 `nginx -t` 检查 Nginx 示例配置。CI 中的 Actions 固定到具体提交，由 Dependabot 每周提交更新。
 
 ## 许可
 

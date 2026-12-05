@@ -78,7 +78,6 @@ openai:
 server:
   # polling：机器人主动连接 Telegram（长轮询）和 Crisp（WebSocket），不需要域名和开放端口
   # webhook：Telegram 和 Crisp 把消息推送到 publicUrl，由 Nginx 反向代理到 listen:port
-  # 用安装脚本的 --domain 站点模式安装时，以下地址设置由服务自动传入，这里无需修改
   mode: polling
   publicUrl: ""         # 例如 https://bot.example.com
   listen: "127.0.0.1"

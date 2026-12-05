@@ -1,0 +1,58 @@
+# systemd 服务示例，用法见 README「部署」。
+# 复制到 /etc/systemd/system/crisp-tg-bot.service 后，把 bot.example.com 换成你的站点目录名，
+# 并用 `command -v node` 确认 ExecStart 中 node 的路径。
+# 需要 systemd 247 或更高版本（LoadCredential）。
+[Unit]
+Description=Crisp <-> Telegram customer support bridge
+Documentation=https://github.com/kunyt/Crisp-TG-Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crisp-tg-bot
+Group=crisp-tg-bot
+WorkingDirectory=/www/wwwroot/bot.example.com
+ExecStart=/usr/local/bin/node /www/wwwroot/bot.example.com/dist/index.js
+Restart=on-failure
+RestartSec=5s
+# 退出码 2 = 配置错误：修正前不要反复重启
+RestartPreventExitStatus=2
+
+# 配置文件只有 root 可读，由 systemd 以凭据形式交给服务
+LoadCredential=config.yml:/www/wwwroot/bot.example.com/config.yml
+Environment=CONFIG_FILE=%d/config.yml
+Environment=DATA_DIR=/www/wwwroot/bot.example.com/data
+Environment=NODE_ENV=production
+
+# 日志写到 OneinStack 的日志目录；不需要时删掉这两行，日志会进入 journalctl
+StandardOutput=append:/data/wwwlogs/bot.example.com_bot.log
+StandardError=append:/data/wwwlogs/bot.example.com_bot.log
+
+# 加固：除数据目录外，整个系统对服务只读
+ReadWritePaths=/www/wwwroot/bot.example.com/data
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# 被拦截的系统调用返回 EPERM，而不是直接杀掉进程（例如 libuv 探测 io_uring）
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

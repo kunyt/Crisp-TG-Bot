@@ -1,0 +1,41 @@
+# Nginx 站点示例（Webhook 模式），用法见 README「部署」。
+# OneinStack 放在 /usr/local/nginx/conf/vhost/bot.example.com.conf。
+# 需要替换：bot.example.com（域名和站点目录）、证书路径、端口 3000（与 config.yml 的 server.port 一致）。
+server {
+  listen 80;
+  server_name bot.example.com;
+  access_log /data/wwwlogs/bot.example.com_nginx.log combined;
+
+  # 只用于申请证书（acme.sh 的 -w 参数指向这个目录），其他文件一律不对外提供
+  location ^~ /.well-known/acme-challenge/ {
+    root /www/wwwroot/bot.example.com/public;
+  }
+  location / {
+    return 301 https://$host$request_uri;
+  }
+}
+
+server {
+  listen 443 ssl;
+  server_name bot.example.com;
+  access_log /data/wwwlogs/bot.example.com_nginx.log combined;
+
+  ssl_certificate /usr/local/nginx/conf/ssl/bot.example.com.crt;
+  ssl_certificate_key /usr/local/nginx/conf/ssl/bot.example.com.key;
+  ssl_protocols TLSv1.2 TLSv1.3;
+
+  client_max_body_size 2m;
+
+  # 全部转发给机器人；机器人只监听 127.0.0.1，站点目录中的文件（包括 config.yml）不会被访问到
+  location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 30s;
+  }
+}

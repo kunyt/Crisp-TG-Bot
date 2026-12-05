@@ -3,3 +3,4 @@ dist/
 data/
 *.sqlite3*
 config.yml
+public/
