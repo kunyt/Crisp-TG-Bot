@@ -4,8 +4,7 @@ import path from "node:path";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { type RunnerHandle, run, sequentialize } from "@grammyjs/runner";
 import { apiThrottler } from "@grammyjs/transformer-throttler";
-import { Bot, BotError, GrammyError } from "grammy";
-import type { Update } from "grammy/types";
+import { Bot } from "grammy";
 import { AccessControl } from "./access.js";
 import { AIResponder } from "./ai.js";
 import { AutoReplier } from "./autoreply.js";
@@ -16,7 +15,6 @@ import { type CrispHandlers, CrispService } from "./crisp.js";
 import { EasyImagesUploader } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
 import { DatabaseLockedError, SchemaVersionError, SessionStore } from "./store.js";
-import { CRISP_HOOK_PATH, TELEGRAM_HOOK_PATH, type WebhookServer, createWebhookServer, deriveSecret } from "./server.js";
 import { registerHandlers, updateKey } from "./telegram.js";
 
 const log = createLogger("app");
@@ -48,11 +46,6 @@ const FORWARDED_RETENTION_DAYS = 7;
 const RTM_DOWN_LIMIT_MS = 5 * 60_000;
 /** Daily database backups kept in <dataDir>/backups. */
 const BACKUPS_KEPT = 7;
-/** Webhook mode: Telegram updates processed at once; beyond this Telegram is asked to retry later. */
-const MAX_UPDATES_IN_FLIGHT = 200;
-/** Webhook mode: how often to check that Telegram still has our webhook and can reach it. */
-const WEBHOOK_CHECK_INTERVAL_MS = 10 * 60_000;
-const ALLOWED_UPDATES = ["message", "edited_message", "callback_query"] as const;
 
 export function createApp(cfg: Config, opts: AppOptions = {}): App {
   // getUpdates long-polls for 30s; anything slower than a minute is treated as failed
@@ -63,13 +56,10 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
   // Installed last = outermost: counts calls before the throttler queues them.
   bot.api.config.use(createBacklogMonitor(cfg.bot.groupId).transformer);
 
-  const webhook = cfg.server.mode === "webhook";
-  const crisp = new CrispService(cfg.crisp.id, cfg.crisp.key, cfg.crisp.website, webhook ? "webhooks" : "websockets");
+  const crisp = new CrispService(cfg.crisp.id, cfg.crisp.key, cfg.crisp.website);
   let store: SessionStore | undefined;
   const timers: NodeJS.Timeout[] = [];
   let runner: RunnerHandle | undefined;
-  let http: WebhookServer | undefined;
-  const updatesInFlight = new Set<Promise<void>>();
   let activeBridge: Bridge | undefined;
 
   async function start(): Promise<void> {
@@ -172,14 +162,9 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
       .setMyCommands(COMMANDS, { scope: { type: "chat", chat_id: cfg.bot.groupId } })
       .catch((err: unknown) => log.warn("Could not register bot commands", err));
 
-    if (webhook) await startWebhook();
-    else await startPolling();
-  }
-
-  async function startPolling(): Promise<void> {
     // Pending updates are kept (no drop) so replies sent while the bot restarted are not lost.
     await bot.api.deleteWebhook({ drop_pending_updates: false });
-    runner = run(bot, { runner: { fetch: { allowed_updates: [...ALLOWED_UPDATES] }, silent: true } });
+    runner = run(bot, { runner: { fetch: { allowed_updates: ["message", "edited_message", "callback_query"] }, silent: true } });
     log.info("Telegram polling started");
     // The runner task only settles when polling ends: by stop(), or on a fatal error such as a
     // revoked token (401) or a second instance polling the same bot (409). Without polling the
@@ -195,106 +180,13 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
     );
   }
 
-  async function startWebhook(): Promise<void> {
-    const publicUrl = new URL(cfg.server.publicUrl);
-    const basePath = publicUrl.pathname.replace(/\/+$/, "");
-    const telegramSecret = cfg.server.telegramSecret || deriveSecret(cfg.bot.token, "telegram-webhook");
-    const crispPathToken = cfg.server.crispPathToken || deriveSecret(cfg.crisp.key, "crisp-webhook");
-    const telegramUrl = `${publicUrl.origin}${basePath}${TELEGRAM_HOOK_PATH}`;
-    const crispUrl = `${publicUrl.origin}${basePath}${CRISP_HOOK_PATH}/${crispPathToken}`;
-
-    http = createWebhookServer({
-      basePath,
-      telegramSecret,
-      crispPathToken,
-      crispSigningSecret: cfg.server.crispSigningSecret,
-      onTelegramUpdate: (update) => {
-        if (stopping || updatesInFlight.size >= MAX_UPDATES_IN_FLIGHT) return "busy";
-        // Updates are handed over in arrival order; sequentialize keeps each topic in order.
-        const task: Promise<void> = bot
-          .handleUpdate(update as Update)
-          .catch(async (err: unknown) => {
-            if (err instanceof BotError) await bot.errorHandler(err);
-            else log.error(`Telegram update failed: ${describeError(err)}`, err);
-          })
-          .catch((err: unknown) => log.error(`Telegram error handler failed: ${describeError(err)}`))
-          .finally(() => updatesInFlight.delete(task));
-        updatesInFlight.add(task);
-        return "ok";
-      },
-      onCrispHook: (body) => (stopping ? "busy" : (crisp.receiveHook(body) ?? "ok")),
-    });
-    try {
-      await http.listen(cfg.server.port, cfg.server.listen);
-    } catch (err) {
-      // A port in use or a bad address will not fix itself on a restart.
-      throw new ConfigError(`Cannot listen on ${cfg.server.listen}:${cfg.server.port}: ${describeError(err)}`);
-    }
-    log.info(`Webhook server listening on http://${cfg.server.listen}:${cfg.server.port} for ${publicUrl.origin}${basePath || "/"}`);
-
-    const register = () =>
-      bot.api.setWebhook(telegramUrl, {
-        secret_token: telegramSecret,
-        allowed_updates: [...ALLOWED_UPDATES],
-        // One request at a time keeps the updates of a topic in order; each is answered at once.
-        max_connections: 1,
-        drop_pending_updates: false,
-      });
-    let registered = false;
-    try {
-      await register();
-      registered = true;
-      log.info(`Telegram webhook set to ${telegramUrl}`);
-    } catch (err) {
-      // "bad webhook" (no certificate yet, DNS not pointing here...): keep running, so Crisp hooks
-      // still work and the periodic check below retries, instead of restarting in a loop.
-      if (!(err instanceof GrammyError) || err.error_code !== 400) throw err;
-      log.error(`Telegram refused the webhook ${telegramUrl}: ${err.description}. Retrying every 10 minutes; check the domain and certificate.`);
-    }
-    log.info(`Crisp Web Hook URL (paste into the plugin's Web Hooks settings): ${crispUrl}`);
-    if (!cfg.server.crispSigningSecret) {
-      log.warn("server.crispSigningSecret is empty: Crisp hooks are only protected by the secret URL; set the plugin's signing secret to verify them");
-    }
-
-    let lastError = 0;
-    const check = async () => {
-      try {
-        const info = await bot.api.getWebhookInfo();
-        if (info.url !== telegramUrl) {
-          // Another copy (or someone using the token) switched the bot to polling or another URL.
-          if (registered) log.warn(`Telegram webhook was changed to ${info.url ? JSON.stringify(info.url) : "polling"}; setting it back`);
-          await register();
-          registered = true;
-          log.info(`Telegram webhook set to ${telegramUrl}`);
-        } else if (info.last_error_date && info.last_error_date !== lastError) {
-          lastError = info.last_error_date;
-          log.warn(`Telegram could not deliver to the webhook: ${info.last_error_message ?? "unknown error"} (check Nginx and the certificate)`);
-        }
-        if (info.pending_update_count > 100) log.warn(`${info.pending_update_count} Telegram updates are waiting for delivery`);
-      } catch (err) {
-        if (err instanceof GrammyError && err.error_code === 401) {
-          opts.onFatal?.(new ConfigError("Telegram rejected the bot token (revoked?)"));
-          return;
-        }
-        if (err instanceof GrammyError && err.error_code === 400) log.error(`Telegram refused the webhook ${telegramUrl}: ${err.description}`);
-        else log.debug(`Webhook check failed: ${describeError(err)}`);
-      }
-    };
-    timers.push(setTimeout(() => void check(), 60_000), setInterval(() => void check(), WEBHOOK_CHECK_INTERVAL_MS));
-  }
-
   let stopping = false;
   async function stop(): Promise<void> {
     stopping = true;
     for (const timer of timers) clearTimeout(timer); // clears intervals too
     // Stop taking new work, let what is in flight finish, then close the database.
     if (runner?.isRunning()) await runner.stop();
-    // The Telegram webhook stays registered: Telegram keeps the updates until the bot is back.
-    await http?.close();
     crisp.close();
-    if (updatesInFlight.size) {
-      await Promise.race([Promise.allSettled([...updatesInFlight]), new Promise((r) => setTimeout(r, 10_000).unref())]);
-    }
     if (activeBridge && !(await activeBridge.idle(10_000))) log.warn("Stopped while some messages were still being sent");
     store?.close();
   }

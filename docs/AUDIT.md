@@ -118,33 +118,26 @@
 - 关停时最多等待 10 秒；客服正在发送的大图片如果还在下载或上传，可能被中断。客服会看到"发送失败"的提示，可以重发。
 - 以后如果数据库结构版本升级，回滚到旧版本时，旧版本会因为版本号检查而拒绝启动，自动回滚会失败。目前所有版本的结构版本号都是 1，不受影响；将来升级结构版本时，需要在升级说明里提醒先备份。
 
-## 七、Webhook 模式与部署方式调整
+## 七、部署方式调整
 
-**部署方式**：按需求移除了一键安装脚本（`deploy/debian/install.sh`）。README 改为列出环境要求和分步安装命令，`deploy/` 下提供 systemd 服务和 Nginx 站点配置的示例文件。这样做的影响：
+按需求做了两项精简：
+
+- **移除一键安装脚本**（`deploy/debian/install.sh`）。README 改为列出环境要求和分步安装命令，`deploy/crisp-tg-bot.service` 提供 systemd 服务示例。
+- **只保留轮询模式**。曾短暂加入的 Webhook 模式（经 Nginx 接收 Telegram 和 Crisp 推送）已删除。它要多依赖域名、Nginx 和证书；而且推送失败时程序无法察觉，运行中丢失的消息补发不回来。对于需要长期稳定运行的单实例机器人，轮询模式更可靠，也不需要对外开放端口。
+
+移除安装脚本的影响：
 
 - M7 中由脚本完成的 Node.js 签名校验不再自动进行。Node.js 由管理员自行安装，请从官方渠道或可信的包源获取。README 要求用 `npm ci --ignore-scripts` 构建，依赖包仍然不能在安装时执行脚本。
-- M8 的自动回滚不再提供。升级前数据库有每日备份，回滚改为用 git 切换到上一个版本后重新构建，步骤见 README。
-- 服务的加固设置（只读系统、独立用户、配置文件只有 root 可读）保留在示例服务文件中，需要管理员按示例使用。
-
-新增的 Webhook 模式会对外开放一个 HTTPS 入口，这是之前没有的攻击面。设计如下：
-
-- **Telegram 入口** `/telegram`：只接受带正确 `X-Telegram-Bot-Api-Secret-Token` 的请求。密钥默认由 Bot Token 经 HMAC 派生，可用 `server.telegramSecret` 指定。比较使用恒定时间算法。
-- **Crisp 入口** `/crisp/<令牌>`：路径中带有由插件密钥派生的随机令牌，猜不到地址就只能得到 404。配置 `server.crispSigningSecret` 后，还会校验 Crisp 的 HMAC-SHA256 签名（`X-Crisp-Signature`），签名不对一律返回 401。另外，事件中的 `website_id` 必须是本网站，其他网站的事件会被忽略。
-- **请求限制**：请求体最大 1 MB；请求头 15 秒、整个请求 30 秒超时。同时处理的 Telegram 更新超过 200 条时返回 503，让 Telegram 稍后重试，避免内存被打满。
-- **监听范围**：程序只监听 `127.0.0.1`，必须经过 Nginx 访问。Nginx 只做反向代理，不提供任何静态文件，只有 `public/.well-known/acme-challenge` 用于申请证书。配置文件和数据库不在 Nginx 能访问的目录里。
-- **快速应答**：鉴权和解析成功后立即返回 200，之后在后台处理。这样处理慢时不会被 Telegram 或 Crisp 当作失败而重复推送；同一话题的更新仍然按顺序处理。
-- **运行身份**：服务用专门的系统用户运行（不和 PHP 站点共用 `www` 用户），只能写自己的 `data/` 目录。配置文件仍然只有 root 可读，通过 `LoadCredential` 交给服务。日志文件是 0640 权限（root 和 adm 组可读），因为里面有 Crisp 推送地址。
-- **Nginx 配置**：示例配置在 CI 中用 `nginx -t` 检查；README 要求修改后先执行 `nginx -t` 再重新加载。
-
-**Webhook 模式下接受的风险**
-- 不填签名密钥时，Crisp 入口只靠地址中的令牌保护。令牌一旦泄露（例如日志被别人看到），别人就可以伪造访客消息发到群里，但无法借此给访客发消息或读取数据。建议一定填写签名密钥。
-- 签名不包含防重放的时间窗口：截获到的合法推送可以重放。不过访客消息按指纹去重，重放不会让消息重复出现；会话状态类事件重放的影响也很小。
-- 和轮询模式不同，程序无法知道推送是否正常送达。如果 Nginx 或证书出了问题，Crisp 和 Telegram 都会重试一段时间。Telegram 的推送错误会每 10 分钟检查一次并写入日志；Crisp 那边需要在插件后台查看推送状态。停机期间的消息在启动时补发，但运行中如果 Crisp 推送长时间失败，超出补发窗口（3 天）的消息需要到 Crisp 后台查看。
-- 这部分只在 CI 中验证了 Nginx 配置能通过检查，以及用模拟请求测试了鉴权逻辑。真实的 Crisp 推送格式和签名，需要部署后用一条测试消息确认。
+- M8 的自动回滚不再提供。数据库有每日备份，回滚改为用 git 切换到上一个版本后重新构建，步骤见 README。
+- 服务的加固设置（只读系统、独立用户、配置文件只有 root 可读、`LoadCredential`）保留在示例服务文件中。
 
 ## 八、升级注意事项
 
 - **权限变化**：默认只有群管理员能回复。部署前请把客服设为群管理员，或者配置 `admins`。
 - **AI 行为变化**：默认改为草稿模式，需要客服确认后才发送。如果想保持原来直接发送的方式，设置 `openai.mode: auto`。
-- **部署方式**：安装脚本已移除。之前用脚本安装的服务（程序在 `/opt/crisp-tg-bot`，配置在 `/etc/crisp-tg-bot`，数据在 `/var/lib/private/crisp-tg-bot`）可以继续运行，但无法再用脚本升级。建议按 README 重新部署到新目录：停掉旧服务，把旧的 `config.yml` 和 `sessions.sqlite3` 复制到新目录（数据库文件改为 `crisp-tg-bot` 用户所有），启动新服务，确认正常后再删除旧文件。
+- **部署方式**：安装脚本已移除。之前用脚本安装的服务（程序在 `/opt/crisp-tg-bot`，配置在 `/etc/crisp-tg-bot`，数据在 `/var/lib/private/crisp-tg-bot`）可以继续运行，但无法再用脚本升级。新的手动部署默认也用 `/opt/crisp-tg-bot` 和同一个服务名，迁移步骤：
+  1. `systemctl stop crisp-tg-bot`，把 `/etc/crisp-tg-bot/config.yml` 和 `/var/lib/private/crisp-tg-bot/sessions.sqlite3` 复制到安全的地方（例如 `/root/`）；
+  2. `rm -rf /opt/crisp-tg-bot /opt/crisp-tg-bot.prev`；
+  3. 按 README 第 1–5 步重新部署。第 3 步改用备份的 `config.yml`；启动前把 `sessions.sqlite3` 复制到 `/opt/crisp-tg-bot/data/`，并执行 `chown crisp-tg-bot:crisp-tg-bot`。第 5 步会覆盖旧的服务文件；
+  4. 确认运行正常后，删除 `/etc/crisp-tg-bot` 和 `/var/lib/private/crisp-tg-bot`。
 - **数据库**：会自动新增投递记录表和草稿表，结构版本号设为 1。旧版本程序（`6b8a939` 之前）不检查版本号，回滚到这些版本后也能运行，只是会忽略新增的表。
