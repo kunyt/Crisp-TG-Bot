@@ -1,6 +1,6 @@
 {
   "name": "crisp-tg-bot",
-  "version": "3.0.0",
+  "version": "1.0.0",
   "description": "Bridge Crisp customer-support conversations to Telegram forum topics",
   "type": "module",
   "private": true,
