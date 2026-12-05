@@ -115,7 +115,9 @@ describe("SessionStore", () => {
   it("persists to disk and reopens", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "db-"));
     const file = path.join(dir, "sessions.sqlite3");
-    new SessionStore(file).save(newSession("py", 7, { headerMessageId: 8, aiEnabled: true }));
+    const first = new SessionStore(file);
+    first.save(newSession("py", 7, { headerMessageId: 8, aiEnabled: true }));
+    first.close(); // the store holds the file exclusively while open
     const reopened = new SessionStore(file).getByTopic(7)!;
     expect(reopened).toMatchObject({ sessionId: "py", headerMessageId: 8, aiEnabled: true, topicClosed: false });
   });
@@ -303,5 +305,25 @@ describe("forceIPv4 config", () => {
     const file = path.join(dir, "config.yml");
     writeFileSync(file, 'bot: {token: "1:a", groupId: -100, forceIPv4: true}\ncrisp: {id: i, key: k, website: w}\n');
     expect(loadConfig(file, {}).bot.forceIPv4).toBe(true);
+  });
+});
+
+describe("single instance and timezone", () => {
+  it("refuses to open a database another copy of the bot is using", async () => {
+    const { SessionStore, DatabaseLockedError } = await import("../src/store.js");
+    const file = path.join(mkdtempSync(path.join(tmpdir(), "lock-")), "s.sqlite3");
+    const first = new SessionStore(file);
+    expect(() => new SessionStore(file)).toThrow(DatabaseLockedError);
+    first.save((await import("../src/store.js")).newSession("s", 1)); // the first copy keeps working
+    first.close();
+    const again = new SessionStore(file); // free once the first copy is gone
+    expect(again.get("s")?.topicId).toBe(1);
+    again.close();
+  }, 15_000);
+
+  it("validates the timezone", () => {
+    expect(loadConfig(undefined, { ...BASE_ENV, APP_TIMEZONE: "Asia/Shanghai" }).app.timezone).toBe("Asia/Shanghai");
+    expect(() => loadConfig(undefined, { ...BASE_ENV, APP_TIMEZONE: "Mars/Base" })).toThrow(/timezone/);
+    expect(loadConfig(undefined, BASE_ENV).app.timezone).toBe("");
   });
 });

@@ -53,6 +53,11 @@ export class SchemaVersionError extends Error {
   override name = "SchemaVersionError";
 }
 
+/** Another process (a second copy of the bot) has the database open. */
+export class DatabaseLockedError extends Error {
+  override name = "DatabaseLockedError";
+}
+
 const COLUMNS = {
   sessionId: "session_id",
   topicId: "topic_id",
@@ -88,8 +93,24 @@ export class SessionStore {
 
   constructor(file: string) {
     if (file !== ":memory:") mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-    this.db = new DatabaseSync(file);
-    this.db.exec("PRAGMA journal_mode=WAL");
+    this.db = new DatabaseSync(file, { timeout: 2000 });
+    try {
+      this.db.exec("PRAGMA journal_mode=WAL");
+      if (file !== ":memory:") {
+        // Hold the database exclusively for the life of the process: a second copy of the bot
+        // on the same data would forward every visitor message twice, so it must not start.
+        this.db.exec("PRAGMA locking_mode=EXCLUSIVE");
+        this.db.exec("BEGIN IMMEDIATE; COMMIT");
+      }
+    } catch (err) {
+      this.db.close();
+      if (err instanceof Error && /locked|busy/i.test(err.message)) {
+        throw new DatabaseLockedError(
+          `${file} is in use by another process: is a second copy of the bot running? (${err.message})`,
+        );
+      }
+      throw err;
+    }
     this.migrate();
   }
 

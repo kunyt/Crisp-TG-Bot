@@ -18,6 +18,8 @@ async function main(): Promise<number> {
     throw err;
   }
   setLogLevel(cfg.app.logLevel);
+  // Servers often run in UTC; operators read replay times and the AI daily limit in local time.
+  if (cfg.app.timezone) process.env.TZ = cfg.app.timezone;
   applyNetworkPreferences(cfg.bot);
   if (cfg.bot.forceIPv4) log.info("forceIPv4 is on: connecting over IPv4 only");
 

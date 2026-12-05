@@ -80,3 +80,5 @@ app:
   # 超过该天数无活动的会话会被遗忘并关闭话题，0 表示永不
   sessionExpireDays: 30
   logLevel: INFO
+  # 时区：补发消息显示的原时间、AI 每日上限的"一天"都按此计算；留空使用服务器时区
+  timezone: "Asia/Shanghai"

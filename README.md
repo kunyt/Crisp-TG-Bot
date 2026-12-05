@@ -90,7 +90,9 @@ sudo deploy/debian/install.sh --rollback
 - **退出码 1**：运行中出现致命错误，systemd 会自动重启。例如 Telegram 轮询停止（Token 被吊销、同一个 Bot 在别处也在运行），或者与 Crisp 实时通道断开超过 5 分钟。
 - **退出码 2**：配置错误，不会自动重启。例如缺少必填项、Crisp 插件密钥失效、数据库来自更新的版本。请按日志提示修正后执行 `sudo systemctl start crisp-tg-bot`。
 
-额外的环境变量可以写在 `/etc/crisp-tg-bot/env`，每行一个 `KEY=value`，优先级高于配置文件。
+额外的环境变量可以写在 `/etc/crisp-tg-bot/env`，每行一个 `KEY=value`，优先级高于配置文件。这个文件里如果放了 Token 或密钥，请执行 `sudo chmod 600 /etc/crisp-tg-bot/env`。
+
+同一份数据只能有一个实例在运行：服务运行时，不要再在同一个数据目录上手动执行 `npm start`。第二个实例会因为数据库被占用而拒绝启动，避免每条访客消息被转发两次。
 
 **网络受限的服务器**
 - 服务器配置了 IPv6 但不通：在配置里设置 `bot.forceIPv4: true`。
@@ -163,6 +165,7 @@ sudo systemctl start crisp-tg-bot                              # systemd 会自�
 | `OPENAI_SESSION_HOURLY_LIMIT` / `OPENAI_DAILY_LIMIT` | 每会话每小时 / 全局每天的 AI 调用上限，0 为不限 |
 | `OPENAI_PAYLOAD` | 系统提示词 |
 | `DATA_DIR` / `SESSION_EXPIRE_DAYS` / `LOG_LEVEL` | 数据目录、会话过期天数、日志级别 |
+| `APP_TIMEZONE` | 时区，如 `Asia/Shanghai`；补发消息的原时间和 AI 每日上限按它计算，留空用服务器时区 |
 
 ## 隐私与权限
 

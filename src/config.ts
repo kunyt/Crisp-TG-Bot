@@ -62,7 +62,8 @@ export interface Config {
   easyimages: { apiUrl?: string; apiToken?: string; sendAs: "markdown" | "file" };
   /** "keyword1|keyword2" -> reply */
   autoreply: { rules: Record<string, string>; cooldownSeconds: number };
-  app: { dataDir: string; sessionExpireDays: number; logLevel: string };
+  /** timezone: IANA name used for times shown to operators and for the daily AI limit; "" = system. */
+  app: { dataDir: string; sessionExpireDays: number; logLevel: string; timezone: string };
 }
 
 export const databasePath = (cfg: Config) => path.join(cfg.app.dataDir, "sessions.sqlite3");
@@ -218,6 +219,7 @@ export function loadConfig(file?: string, env: Env = process.env): Config {
       dataDir: str(e("DATA_DIR") ?? pick(app, "dataDir"), "."),
       sessionExpireDays: int(e("SESSION_EXPIRE_DAYS") ?? pick(app, "sessionExpireDays"), "app.sessionExpireDays", 30),
       logLevel: str(e("LOG_LEVEL") ?? pick(app, "logLevel"), "info").toLowerCase(),
+      timezone: str(e("APP_TIMEZONE") ?? pick(app, "timezone")),
     },
   };
   validate(cfg);
@@ -239,6 +241,13 @@ export function validate(cfg: Config): void {
   }
   if (cfg.openai.maxInputChars < 1) problems.push("openai.maxInputChars must be >= 1");
   if (cfg.autoreply.cooldownSeconds < 0) problems.push("autoreply.cooldown must be >= 0");
+  if (cfg.app.timezone) {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: cfg.app.timezone });
+    } catch {
+      problems.push(`app.timezone: unknown time zone ${JSON.stringify(cfg.app.timezone)} (e.g. Asia/Shanghai)`);
+    }
+  }
   if (cfg.app.sessionExpireDays < 0) problems.push("app.sessionExpireDays must be >= 0 (0 = never)");
   if (!["debug", "info", "warn", "warning", "error"].includes(cfg.app.logLevel)) {
     problems.push("app.logLevel must be one of debug, info, warn, error");

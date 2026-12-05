@@ -14,7 +14,7 @@ import { type Config, ConfigError, aiEnabled, databasePath, imagesEnabled } from
 import { type CrispHandlers, CrispService } from "./crisp.js";
 import { EasyImagesUploader } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
-import { SchemaVersionError, SessionStore } from "./store.js";
+import { DatabaseLockedError, SchemaVersionError, SessionStore } from "./store.js";
 import { registerHandlers, updateKey } from "./telegram.js";
 
 const log = createLogger("app");
@@ -78,6 +78,8 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
     } catch (err) {
       // Restarting cannot fix a database from a newer release: stop with the config exit code.
       if (err instanceof SchemaVersionError) throw new ConfigError(err.message);
+      // A second copy: exit 1, so a supervised instance retries until the other one is gone.
+      if (err instanceof DatabaseLockedError) throw new Error(err.message);
       throw err;
     }
     log.info(`Session store ready at ${databasePath(cfg)} (schema ${store.schemaVersion}, ${store.count()} conversations)`);
