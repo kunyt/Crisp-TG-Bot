@@ -186,7 +186,16 @@ systemctl start crisp-tg-bot
 
 ## 配置
 
-所有选项见 [config.yml.example](config.yml.example)。常用环境变量（优先级高于配置文件）：
+所有选项见 [config.yml.example](config.yml.example)。一般直接修改 `config.yml` 即可，也可以用环境变量覆盖（优先级高于配置文件）。用 systemd 运行时，执行 `systemctl edit crisp-tg-bot`，在打开的文件中写入：
+
+```ini
+[Service]
+Environment=LOG_LEVEL=debug
+```
+
+保存后执行 `systemctl restart crisp-tg-bot`。不要把 Token 等密钥写在这里：服务文件所有用户都能读，密钥请放在 `config.yml`。示例服务文件已经通过 `DATA_DIR` 指定了数据目录。
+
+常用环境变量：
 
 | 变量 | 说明 |
 | --- | --- |
@@ -255,7 +264,7 @@ src/
 ├── mutex.ts       按会话串行的 FIFO 锁
 ├── ai.ts / autoreply.ts / images.ts / formatting.ts / logger.ts
 test/              Vitest 用例
-deploy/           systemd 服务示例
+deploy/            systemd 服务示例
 ```
 
 ## 开发
