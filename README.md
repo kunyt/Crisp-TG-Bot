@@ -220,9 +220,31 @@ Environment=LOG_LEVEL=debug
 
 ## 隐私与权限
 
-- 访客的邮箱、电话、位置、设备和自定义数据会显示在 TG 群里，群内所有成员（包括以后加入的）都能看到。用 `headerFields` 只保留必要的字段，并在 Telegram 群设置中把「新成员可见历史消息」关闭。
+- 访客的邮箱、电话、位置、设备和自定义数据会显示在 TG 群里，群内所有成员都能看到。开启话题（Topics）的群无法关闭「新成员可见历史消息」，以后加入的成员也能翻到全部记录。所以请只把可信的客服拉进群，并用 `headerFields` 只保留必要的字段。
 - 开启 AI 后，访客消息会发送到所配置的 AI 服务商。请在网站的隐私政策中说明这一点，必要时只对部分会话开启 AI。
 - 客服发给访客的图片会上传到图床，成为可公开访问的链接；图床请使用 https。
+
+## 常见问题
+
+**日志出现 `409: Conflict: terminated by other getUpdates request`，服务反复重启**
+
+同一个 Bot Token 正在被另一个程序使用。Telegram 同一时间只允许一个程序读取 Bot 的消息，另一个程序一读，这边就被挤掉，程序退出后由 systemd 重启，两边会反复互相挤掉。常见的是旧版机器人还在运行：可能在别的服务器上，也可能是 Docker、pm2、screen 里没关掉的测试进程。
+
+- 在本机查找：`ps aux | grep -E "node|python|bot" | grep -v grep`，以及 `systemctl list-units --all | grep -i -E "crisp|bot"`。
+- 找到后停掉，并禁止开机启动，例如 `systemctl disable --now <服务名>`。否则那台机器重启后问题会再次出现。
+- 找不到时，私聊 @BotFather 发送 `/revoke` 换一个 Token，旧 Token 立即失效；然后把新 Token 填进 `config.yml`，重启服务。
+
+**客服操作提示 `your authentication token lacks a required scope permission (HTTP 403)`**
+
+Crisp 插件 Token 缺少对应的权限，例如 `/close` 提示「结束会话失败」，就是缺少 `website:conversation:states` 的写权限。
+
+- 在 Crisp Marketplace 打开插件 → Tokens，为当前使用的 Token 补上「准备工作」中列出的权限，读和写都要勾选。Production Token 改权限后需要等 Crisp 重新审核。
+- 改完仍然报 403 时，在插件页面重新点一次 Install Plugin on Website，让网站确认新的权限。
+- 检查其他功能有没有受影响：`journalctl -u crisp-tg-bot --since today | grep -i -E "403|scope"`。
+
+**启动后日志停在 `Crisp credentials verified` 之前，或程序以退出码 2 退出**
+
+这是配置问题，例如 Token、群 ID 或 Crisp 插件信息填错了。按日志里的提示修改 `config.yml`，然后执行 `systemctl start crisp-tg-bot`。
 
 ## 准备工作
 
