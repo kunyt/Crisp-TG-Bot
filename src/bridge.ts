@@ -59,11 +59,22 @@ export interface VisitorMessage {
   fingerprint?: number;
   timestamp?: number;
   user?: { nickname?: string };
+  /** Files sent together with a text (e.g. a screenshot under a question). */
+  attachments?: unknown;
 }
 
 type InboxItem = { msg: VisitorMessage; replayed: boolean; resolve: () => void };
 
 const isText = (msg: VisitorMessage) => (msg.type ?? "text") === "text" && typeof msg.content === "string";
+
+type Attachment = { name?: string; type?: string; url: string };
+/** The files attached to a text or note message (Crisp keeps them apart from the text). */
+export function attachmentsOf(msg: { attachments?: unknown }): Attachment[] {
+  if (!Array.isArray(msg.attachments)) return [];
+  return msg.attachments.filter(
+    (a): a is Attachment => Boolean(a) && typeof a === "object" && typeof (a as { url?: unknown }).url === "string",
+  );
+}
 
 /** Meta key: time (ms) up to which every visitor message is known to have reached Telegram. */
 const MARKER_KEY = "visitor_delivered_until_ms";
@@ -469,12 +480,19 @@ export class Bridge {
       await this.markDelivered(sessionId, run);
     };
     for (const item of items) {
-      if (isText(item.msg)) {
+      const files = attachmentsOf(item.msg);
+      if (isText(item.msg) && files.length === 0) {
         texts.push(item);
         continue;
       }
       await flushTexts();
-      await this.postContent(session, item.msg.type ?? "text", item.msg.content, this.replayLabel(item), { recreate: true });
+      const label = this.replayLabel(item);
+      if (!isText(item.msg)) {
+        await this.postContent(session, item.msg.type ?? "text", item.msg.content, label, { recreate: true });
+      } else if (String(item.msg.content).trim()) {
+        await this.postText(session, label + esc(item.msg.content), { recreate: true });
+      }
+      for (const file of files) await this.postContent(session, "file", file, label, { recreate: true });
       await this.markDelivered(sessionId, [item]);
     }
     await flushTexts();
@@ -602,6 +620,7 @@ export class Bridge {
           fingerprint: m.fingerprint,
           timestamp: m.timestamp,
           user: m.user,
+          attachments: m.attachments,
         });
       }
       if (oldest < since || (before !== undefined && oldest >= before)) break; // window covered, or no progress
@@ -720,7 +739,12 @@ export class Bridge {
         const label = kind === "note" ? "📝 内部备注" : "🧑‍💼 Crisp 回复";
         try {
           // Silent: the operator wrote it, nobody needs to be alerted; it is there for context.
-          await this.postContent(session, kind, data.content, `<b>${label} · ${who}</b>\n`, { silent: true });
+          const heading = `<b>${label} · ${who}</b>\n`;
+          const files = attachmentsOf(data as { attachments?: unknown });
+          if (!(files.length && kind === "text" && !String(data.content ?? "").trim())) {
+            await this.postContent(session, kind, data.content, heading, { silent: true });
+          }
+          for (const file of files) await this.postContent(session, "file", file, heading, { silent: true });
         } catch (err) {
           if (err instanceof TopicGoneError) return;
           throw err;

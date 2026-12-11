@@ -395,3 +395,59 @@ describe("Topics deleted in Telegram and /delete", () => {
     expect(store.get("session_abc")?.topicClosed).toBe(true);
   });
 });
+
+describe("Files attached to a text message", () => {
+  const screenshot = { name: "shot.jpg", type: "image/jpeg", url: "https://storage.crisp.chat/users/upload/shot.jpg" };
+
+  it("forwards the text and then the screenshot a visitor sent with it", async () => {
+    const { bridge, telegram, crisp } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    await bridge.onVisitorMessage({ ...visitor("look at this (", { fp: 77 }), attachments: [screenshot] });
+    const topic = telegram.calls.filter((c) => c[0] === "sendMessage").at(-1)![1];
+    expect(telegram.calls.slice(-2)).toEqual([
+      ["sendMessage", topic, "look at this ("],
+      ["sendPhoto", topic, screenshot.url],
+    ]);
+    expect(crisp.read.flatMap(([, fps]) => fps)).toContain(77);
+  });
+
+  it("forwards an attachment sent without text, and posts other files as links", async () => {
+    const { bridge, telegram } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    const before = telegram.calls.length;
+    const pdf = { name: "log.pdf", type: "application/pdf", url: "https://storage.crisp.chat/users/upload/log.pdf" };
+    await bridge.onVisitorMessage({ ...visitor("", { fp: 78 }), attachments: [screenshot, pdf] });
+    const added = telegram.calls.slice(before);
+    expect(added[0]?.[0]).toBe("sendPhoto");
+    // The fake refuses documents by URL, so the bridge falls back to a link.
+    expect(added.at(-1)?.[0]).toBe("sendMessage");
+    expect(String(added.at(-1)?.[2])).toContain("log.pdf");
+    expect(added.filter((c) => c[0] === "sendMessage" && c[2] === "")).toEqual([]);
+  });
+
+  it("keeps attachments when replaying messages missed while disconnected", async () => {
+    const { bridge, crisp, telegram, store } = makeBridge();
+    const now = Date.now();
+    store.setMeta("visitor_delivered_until_ms", String(now - 3_600_000));
+    crisp.conversations = [{ session_id: "s1", updated_at: now }];
+    crisp.history.set("s1", [
+      { from: "user", type: "text", content: "see", fingerprint: 5, timestamp: now - 1_000, attachments: [screenshot] },
+    ]);
+    expect(await bridge.catchUp()).toBe(1);
+    expect(telegram.calls.at(-1)?.[0]).toBe("sendPhoto");
+    expect(telegram.texts().at(-1)).toMatch(/补发.*see/s);
+  });
+
+  it("mirrors files attached to a dashboard reply", async () => {
+    const { bridge, telegram } = makeBridge();
+    bridge.echoWaitMs = 0;
+    await bridge.onVisitorMessage(visitor("hi"));
+    await bridge.onOperatorMessage({
+      website_id: WEBSITE, session_id: "session_abc", inbox_id: null, from: "operator", origin: "chat",
+      type: "text", content: "here you go", fingerprint: 4343, timestamp: 0, user: { nickname: "Carol" },
+      attachments: [screenshot],
+    } as never);
+    expect(telegram.texts().at(-1)).toContain("here you go");
+    expect(telegram.calls.at(-1)).toEqual(["sendPhoto", expect.anything(), screenshot.url]);
+  });
+});
