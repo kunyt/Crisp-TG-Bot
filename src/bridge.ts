@@ -15,6 +15,8 @@ const log = createLogger("bridge");
 
 export const AI_CALLBACK_PREFIX = "ai:";
 export const DRAFT_CALLBACK_PREFIX = "draft:";
+/** "del:<session>" confirms /delete, "del:cancel" dismisses the question. */
+export const DELETE_CALLBACK_PREFIX = "del:";
 /** Crisp RTM events that change visitor information shown in the topic header. */
 export const PROFILE_EVENTS = [
   "session:set_email",
@@ -32,6 +34,7 @@ export type TelegramApi = Pick<
   | "editForumTopic"
   | "closeForumTopic"
   | "reopenForumTopic"
+  | "deleteForumTopic"
   | "sendMessage"
   | "sendPhoto"
   | "sendDocument"
@@ -75,6 +78,28 @@ const REPLAY_ANSWER_MAX_AGE_MS = 10 * 60_000;
 /** Lower-cased Telegram error description, or undefined for non-Telegram errors. */
 const tgError = (err: unknown) => (err instanceof GrammyError ? err.description.toLowerCase() : undefined);
 const THREAD_GONE = ["thread not found", "topic_deleted", "topic_id_invalid"];
+const isThreadGone = (err: unknown) => {
+  const error = tgError(err);
+  return Boolean(error && THREAD_GONE.some((marker) => error.includes(marker)));
+};
+
+/**
+ * The topic was deleted in Telegram and the message was not from the visitor, so it was not
+ * recreated: the conversation is forgotten until the visitor writes again.
+ */
+export class TopicGoneError extends Error {
+  override name = "TopicGoneError";
+}
+
+interface PostOptions {
+  /** Recreate the topic when it was deleted; only for visitor messages, which need an answer. */
+  recreate?: boolean;
+  /** Deliver without a notification sound (e.g. replies mirrored from the Crisp dashboard). */
+  silent?: boolean;
+}
+
+/** Outcome of /delete. */
+export type DeleteResult = "deleted" | { closedInstead: string };
 
 export interface BridgeDeps {
   cfg: Config;
@@ -209,18 +234,21 @@ export class Bridge {
     meta ??= await this.fetchMeta(session.sessionId);
     const text = renderHeader(meta, session.nickname, this.websiteId, session.sessionId, this.cfg.bot.headerFields);
     try {
-      const msg = await this.tg.sendMessage(this.groupId, text, {
-        message_thread_id: session.topicId,
-        parse_mode: "HTML",
-        reply_markup: this.aiKeyboard(session),
-        link_preview_options: { is_disabled: true },
-      });
+      const msg = await this.sendToTopic(session, (thread) =>
+        this.tg.sendMessage(this.groupId, text, {
+          message_thread_id: thread,
+          parse_mode: "HTML",
+          reply_markup: this.aiKeyboard(session),
+          link_preview_options: { is_disabled: true },
+        }),
+      );
       session.headerMessageId = msg.message_id;
       this.store.update(session.sessionId, { headerMessageId: msg.message_id });
       await this.tg
         .pinChatMessage(this.groupId, msg.message_id, { disable_notification: true })
         .catch((err: unknown) => log.debug(`Could not pin header: ${describeError(err)}`));
     } catch (err) {
+      if (err instanceof TopicGoneError) return; // a profile update for a topic deleted in Telegram
       log.error(`Could not post the header for ${session.sessionId}: ${describeError(err)}`);
     }
   }
@@ -284,8 +312,12 @@ export class Bridge {
     this.store.update(session.sessionId, { topicClosed: false });
   }
 
-  /** Send into the session topic, repairing closed or deleted topics. */
-  private async sendToTopic<T>(session: Session, send: (threadId: number) => Promise<T>): Promise<T> {
+  /**
+   * Send into the session topic, reopening a closed topic. A deleted topic is recreated only when
+   * `recreate` is set (visitor messages); otherwise the conversation is forgotten and
+   * TopicGoneError is thrown, so a Crisp-side event never brings back a topic someone deleted.
+   */
+  private async sendToTopic<T>(session: Session, send: (threadId: number) => Promise<T>, opts: PostOptions = {}): Promise<T> {
     try {
       return await send(session.topicId);
     } catch (err) {
@@ -294,7 +326,12 @@ export class Bridge {
         await this.reopen(session);
         return send(session.topicId);
       }
-      if (error && THREAD_GONE.some((marker) => error.includes(marker))) {
+      if (isThreadGone(err)) {
+        if (!opts.recreate) {
+          this.forget(session.sessionId);
+          log.info(`Topic ${session.topicId} was deleted in Telegram; ${session.sessionId} gets a new topic when the visitor writes again`);
+          throw new TopicGoneError(`topic ${session.topicId} was deleted`);
+        }
         log.warn(`Topic ${session.topicId} is gone, recreating for ${session.sessionId}`);
         const fresh = await this.createTopic(session.sessionId, session.nickname, session);
         if (!fresh) throw err;
@@ -305,23 +342,27 @@ export class Bridge {
     }
   }
 
-  async postText(session: Session, html: string): Promise<void> {
+  async postText(session: Session, html: string, opts: PostOptions = {}): Promise<void> {
     for (const chunk of splitHtml(html)) {
-      await this.sendToTopic(session, (thread) =>
-        this.tg.sendMessage(this.groupId, chunk, {
-          message_thread_id: thread,
-          parse_mode: "HTML",
-          link_preview_options: { is_disabled: true },
-        }),
+      await this.sendToTopic(
+        session,
+        (thread) =>
+          this.tg.sendMessage(this.groupId, chunk, {
+            message_thread_id: thread,
+            parse_mode: "HTML",
+            link_preview_options: { is_disabled: true },
+            ...(opts.silent ? { disable_notification: true } : {}),
+          }),
+        opts,
       );
     }
   }
 
-  private async postMedia(session: Session, kind: MediaKind, url: URL, name: string, prefix = ""): Promise<void> {
+  private async postMedia(session: Session, kind: MediaKind, url: URL, name: string, prefix = "", opts: PostOptions = {}): Promise<void> {
     // Cut the visitor-chosen name before escaping so the caption never ends inside an HTML tag.
     const room = TG_CAPTION_LIMIT - prefix.length - url.host.length - 20;
     const caption = `${prefix}${esc([...name].slice(0, Math.max(room / 6, 0)).join(""))}（来自 ${esc(url.host)}）`;
-    const other = { caption, parse_mode: "HTML" as const };
+    const other = { caption, parse_mode: "HTML" as const, ...(opts.silent ? { disable_notification: true } : {}) };
     const senders: Record<MediaKind, (thread: number) => Promise<unknown>> = {
       photo: (thread) => this.tg.sendPhoto(this.groupId, url.href, { ...other, message_thread_id: thread }),
       document: (thread) => this.tg.sendDocument(this.groupId, url.href, { ...other, message_thread_id: thread }),
@@ -329,29 +370,29 @@ export class Bridge {
       audio: (thread) => this.tg.sendAudio(this.groupId, url.href, { ...other, message_thread_id: thread }),
     };
     try {
-      await this.sendToTopic(session, senders[kind]);
+      await this.sendToTopic(session, senders[kind], opts);
     } catch (err) {
       if (!(err instanceof GrammyError)) throw err;
       // Telegram could not fetch the URL (size, format, auth): fall back to a link.
       log.info(`Sending ${kind} by URL failed (${err.description}), posting a link instead`);
-      await this.postText(session, `${prefix}📎 ${visitorLink(url.href, name)}`);
+      await this.postText(session, `${prefix}📎 ${visitorLink(url.href, name)}`, opts);
     }
   }
 
-  private async postContent(session: Session, kind: string, content: unknown, prefix = ""): Promise<void> {
-    if (kind === "text" || kind === "note") return this.postText(session, prefix + esc(content));
+  private async postContent(session: Session, kind: string, content: unknown, prefix = "", opts: PostOptions = {}): Promise<void> {
+    if (kind === "text" || kind === "note") return this.postText(session, prefix + esc(content), opts);
     const file = content as { url?: string; name?: string; type?: string } | null;
     if ((kind === "file" || kind === "animation" || kind === "audio") && file?.url) {
       const url = safeUrl(file.url);
       // Only http(s) links are fetched or shown as links; anything else is shown as text.
-      if (!url) return this.postText(session, `${prefix}📎 ${visitorLink(file.url, String(file.name ?? ""))}`);
+      if (!url) return this.postText(session, `${prefix}📎 ${visitorLink(file.url, String(file.name ?? ""))}`, opts);
       const mime = file.type ?? "";
       const media: MediaKind =
         kind !== "file" ? kind : mime.startsWith("image/") && !mime.endsWith("gif") ? "photo" : "document";
-      return this.postMedia(session, media, url, String(file.name ?? ""), prefix);
+      return this.postMedia(session, media, url, String(file.name ?? ""), prefix, opts);
     }
     const summary = typeof content === "string" ? content : JSON.stringify(content);
-    return this.postText(session, `${prefix}<i>[${esc(kind)}]</i> ${esc(summary.slice(0, 500))}`);
+    return this.postText(session, `${prefix}<i>[${esc(kind)}]</i> ${esc(summary.slice(0, 500))}`, opts);
   }
 
   // ================================================================ Crisp -> Telegram
@@ -424,7 +465,7 @@ export class Bridge {
       if (texts.length === 0) return;
       const run = texts;
       texts = [];
-      await this.postText(session, run.map((i) => this.replayLabel(i) + esc(i.msg.content)).join("\n"));
+      await this.postText(session, run.map((i) => this.replayLabel(i) + esc(i.msg.content)).join("\n"), { recreate: true });
       await this.markDelivered(sessionId, run);
     };
     for (const item of items) {
@@ -433,7 +474,7 @@ export class Bridge {
         continue;
       }
       await flushTexts();
-      await this.postContent(session, item.msg.type ?? "text", item.msg.content, this.replayLabel(item));
+      await this.postContent(session, item.msg.type ?? "text", item.msg.content, this.replayLabel(item), { recreate: true });
       await this.markDelivered(sessionId, [item]);
     }
     await flushTexts();
@@ -677,7 +718,13 @@ export class Bridge {
       if (this.cfg.crisp.mirrorOperatorMessages && kind !== "event") {
         const who = esc(data.user?.nickname || "客服");
         const label = kind === "note" ? "📝 内部备注" : "🧑‍💼 Crisp 回复";
-        await this.postContent(session, kind, data.content, `<b>${label} · ${who}</b>\n`);
+        try {
+          // Silent: the operator wrote it, nobody needs to be alerted; it is there for context.
+          await this.postContent(session, kind, data.content, `<b>${label} · ${who}</b>\n`, { silent: true });
+        } catch (err) {
+          if (err instanceof TopicGoneError) return;
+          throw err;
+        }
       }
       if (kind === "text" && typeof data.content === "string") await this.afterOperatorReply(session, data.content);
     });
@@ -759,11 +806,43 @@ export class Bridge {
     });
   }
 
+  /**
+   * `/delete`: resolve the conversation in Crisp (its history stays there), then delete the topic
+   * and forget the conversation; a later visitor message opens a new topic. When the topic cannot
+   * be deleted (the bot lacks the "delete messages" right), it is closed instead.
+   */
+  async deleteConversation(session: Session): Promise<DeleteResult> {
+    await this.crisp.setState(session.sessionId, "resolved"); // on failure nothing is deleted
+    return this.mutex.run(session.sessionId, async () => {
+      const current = this.store.get(session.sessionId);
+      if (!current) return "deleted";
+      try {
+        await this.tg.deleteForumTopic(this.groupId, current.topicId);
+      } catch (err) {
+        if (!isThreadGone(err)) {
+          log.warn(`Could not delete topic ${current.topicId}: ${describeError(err)}`);
+          if (!current.topicClosed) await this.closeTopic(current, "✅ 会话已标记为已解决");
+          return { closedInstead: describeError(err) };
+        }
+      }
+      this.forget(current.sessionId);
+      log.info(`Deleted topic ${current.topicId} of ${current.sessionId} (resolved in Crisp)`);
+      return "deleted";
+    });
+  }
+
+  /** Drop the conversation's topic mapping and AI context; the next visitor message starts over. */
+  private forget(sessionId: string): void {
+    this.store.delete(sessionId);
+    this.ai?.forget(sessionId);
+  }
+
   private async closeTopic(session: Session, notice: string): Promise<void> {
     try {
       await this.postText(session, notice);
       await this.tg.closeForumTopic(this.groupId, session.topicId);
     } catch (err) {
+      if (err instanceof TopicGoneError) return; // deleted in Telegram: already forgotten
       log.warn(`Could not close topic ${session.topicId}: ${describeError(err)}`);
     }
     session.topicClosed = true;
@@ -795,8 +874,7 @@ export class Bridge {
     const expired = this.store.idleSince(Date.now() / 1000 - maxIdleDays * 86400);
     for (const session of expired) {
       if (!session.topicClosed) await this.tg.closeForumTopic(this.groupId, session.topicId).catch(() => undefined);
-      this.store.delete(session.sessionId);
-      this.ai?.forget(session.sessionId);
+      this.forget(session.sessionId);
     }
     if (expired.length) log.info(`Forgot ${expired.length} conversations idle for more than ${maxIdleDays} days`);
     return expired.length;

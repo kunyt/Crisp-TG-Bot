@@ -27,6 +27,7 @@ crisp:
   botName: "智能客服"
   botAvatar: ""
   # 把在 Crisp 后台的客服回复同步到 TG 话题
+  # 以静默消息发送（不响铃），只用来保留上下文
   mirrorOperatorMessages: true
   # Crisp 中会话标记为已解决时关闭 TG 话题（访客再发消息会自动重开）
   closeTopicOnResolve: true

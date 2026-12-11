@@ -10,12 +10,13 @@
 - 发送成功打 👌 反应，失败在话题内明确提示，不会静默丢消息
 - 访客消息不丢：转发到 TG 成功后才在 Crisp 标记已读；RTM 断线或程序重启期间的访客消息，重连后自动从 Crisp 补发（带「补发」标记，按指纹去重），转发失败的每 5 分钟重试
 - 群内限流时（Telegram 限制单群约 20 条/分钟），同一会话积压的文字合并为一条发送，积压过多会在日志中告警
-- 可选同步在 Crisp 后台的客服回复到话题，多人协作不丢上下文
+- 可选同步在 Crisp 后台的客服回复到话题（静默消息，不响铃），多人协作不丢上下文
 - 关键词自动回复（带冷却），以及兼容 OpenAI 协议的 AI 回复（可配模型、接口地址、上下文轮数）
 - AI 默认「草稿模式」：回答先发到话题，客服点按钮确认后才发给访客；可配屏蔽词、单次长度、每会话每小时与每日调用上限
 - 人工客服回复后自动暂停该会话 AI，避免人机抢答
-- 话题内命令：`/ai` 开关 AI、`/info` 刷新访客信息、`/close` 结束会话并关闭话题
-- Crisp 中标记已解决时自动关闭话题，访客再来消息自动重开；话题被误删会自动重建
+- 话题内命令：`/ai` 开关 AI、`/info` 刷新访客信息、`/close` 结束会话并关闭话题、`/delete` 结束会话并删除话题（需点按钮确认；Crisp 中的聊天记录保留）
+- Crisp 中标记已解决时自动关闭话题，访客再来消息自动重开
+- 在 Telegram 里删掉的话题不会被 Crisp 的回复、标记已解决或资料更新重新拉起；只有访客再发消息时才新建话题
 - 默认只有群管理员能回复访客、使用命令和按钮，也可用 `admins` 指定用户；非管理员或在无会话的话题里发言会收到提示，不会静默丢弃
 - 不同会话的客服回复并行处理（同一话题内保持顺序），发图慢不会卡住其他会话
 - 访客发来的文件链接只接受 http/https，并显示真实域名，防止伪装链接
@@ -236,7 +237,7 @@ Environment=LOG_LEVEL=debug
 
 **客服操作提示 `your authentication token lacks a required scope permission (HTTP 403)`**
 
-Crisp 插件 Token 缺少对应的权限，例如 `/close` 提示「结束会话失败」，就是缺少 `website:conversation:states` 的写权限。
+Crisp 插件 Token 缺少对应的权限，例如 `/close` 提示「结束会话失败」或 `/delete` 提示「删除失败」，就是缺少 `website:conversation:states` 的写权限。
 
 - 在 Crisp Marketplace 打开插件 → Tokens，为当前使用的 Token 补上「准备工作」中列出的权限，读和写都要勾选。Production Token 改权限后需要等 Crisp 重新审核。
 - 改完仍然报 403 时，在插件页面重新点一次 Install Plugin on Website，让网站确认新的权限。
@@ -256,7 +257,7 @@ Crisp 插件 Token 缺少对应的权限，例如 `/close` 提示「结束会话
 ### 创建 Telegram 话题群
 
 1. 创建群聊并拉入 Bot
-2. 在群设置中开启话题（Topics），将 Bot 设为管理员，并授予「管理话题」「置顶消息」权限
+2. 在群设置中开启话题（Topics），将 Bot 设为管理员，并授予「管理话题」「置顶消息」「删除消息」权限（`/delete` 删除话题需要「删除消息」；没有这个权限时，`/delete` 只会关闭话题）
 3. 把负责回复访客的客服设为群管理员（或在 `admins` 中列出），普通成员只能查看
 
 ### 申请 Crisp 插件
@@ -266,7 +267,7 @@ Crisp 插件 Token 缺少对应的权限，例如 `/close` 提示「结束会话
 3. 申请 Production Token，添加以下读写权限：
    - `website:conversation:sessions`
    - `website:conversation:messages`
-   - `website:conversation:states`（`/close` 与自动关闭话题需要）
+   - `website:conversation:states`（`/close`、`/delete` 需要）
 4. 保存后获得 ID 与 Key，点击 Install Plugin on Website
 
 ## 目录
@@ -278,7 +279,7 @@ src/
 ├── config.ts      YAML + 环境变量配置与校验
 ├── crisp.ts       官方 SDK 的薄封装（REST + RTM）
 ├── bridge.ts      核心转发逻辑（Crisp ⇄ Telegram）
-├── telegram.ts    grammY 处理器：客服回复、/ai /info /close、AI 开关与草稿按钮
+├── telegram.ts    grammY 处理器：客服回复、/ai /info /close /delete、AI 开关与草稿按钮
 ├── access.ts      客服权限（群管理员 / admins 白名单）
 ├── store.ts       node:sqlite 会话存储与访客消息投递记录
 ├── backlog.ts     TG 发送队列积压监控

@@ -83,6 +83,41 @@ describe("Telegram handlers", () => {
     expect(calls.find((c) => c.method === "editMessageText")?.payload.text).toContain("已由 u1 确认发送");
   });
 
+  it("/delete asks first and deletes only when an admin confirms", async () => {
+    const { bot, bridge, crisp, telegram, store, calls, message } = setup();
+    await bridge.onVisitorMessage(visitor("hi"));
+    const topic = store.get("session_abc")!.topicId;
+    const command = message(1, "/delete", topic);
+    (command.message as { entities?: unknown }).entities = [{ type: "bot_command", offset: 0, length: 7 }];
+    await bot.handleUpdate(command);
+    const question = calls.filter((c) => c.method === "sendMessage").at(-1)!.payload;
+    expect(String(question.text)).toContain("无法恢复");
+    expect(JSON.stringify(question.reply_markup)).toContain("del:session_abc");
+    expect(crisp.states).toEqual([]); // nothing happens before the button is pressed
+
+    const press = (from: number, data: string): Update => ({
+      update_id: 700 + from,
+      callback_query: {
+        id: `del${from}`, chat_instance: "x", data,
+        from: { id: from, is_bot: false, first_name: `u${from}` },
+        message: {
+          message_id: 6, date: 0, text: "确定删除这个会话话题吗？", message_thread_id: topic, is_topic_message: true,
+          chat: { id: GROUP, type: "supergroup", title: "g", is_forum: true },
+        },
+      } as never,
+    });
+    await bot.handleUpdate(press(2, "del:session_abc")); // not an admin
+    expect(crisp.states).toEqual([]);
+    await bot.handleUpdate(press(1, "del:cancel"));
+    expect(crisp.states).toEqual([]);
+    expect(store.get("session_abc")).toBeDefined();
+
+    await bot.handleUpdate(press(1, "del:session_abc"));
+    expect(crisp.states).toEqual([["session_abc", "resolved"]]);
+    expect(telegram.calls.at(-1)).toEqual(["deleteForumTopic", topic]);
+    expect(store.get("session_abc")).toBeUndefined();
+  });
+
   it("sends Telegram formatting as Markdown and warns about edits (L5, L6)", async () => {
     const { bot, bridge, crisp, store, message, replies } = setup();
     await bridge.onVisitorMessage(visitor("hi"));

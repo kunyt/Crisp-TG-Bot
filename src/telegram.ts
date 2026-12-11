@@ -1,8 +1,8 @@
 /** grammY handlers: operator replies, topic commands and the AI toggle button. */
-import type { Bot, Context } from "grammy";
+import { type Bot, type Context, InlineKeyboard } from "grammy";
 import type { Message } from "grammy/types";
 import type { AccessControl } from "./access.js";
-import { AI_CALLBACK_PREFIX, type Bridge, DRAFT_CALLBACK_PREFIX } from "./bridge.js";
+import { AI_CALLBACK_PREFIX, type Bridge, DELETE_CALLBACK_PREFIX, DRAFT_CALLBACK_PREFIX } from "./bridge.js";
 import { esc, HELP_TEXT } from "./formatting.js";
 import type { Bytes } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
@@ -100,6 +100,24 @@ export function registerHandlers(bot: Bot, bridge: Bridge, access: AccessControl
     }
   });
 
+  // Deleting a topic cannot be undone, so /delete only asks; the button does the work.
+  group.command("delete", async (ctx) => {
+    const session = await commandSession(ctx);
+    if (!session) return;
+    const keyboard = new InlineKeyboard()
+      .text("🗑 确认删除", DELETE_CALLBACK_PREFIX + session.sessionId)
+      .text("取消", `${DELETE_CALLBACK_PREFIX}cancel`);
+    await ctx.reply(
+      [
+        "确定删除这个会话话题吗？",
+        "• Crisp 中的会话会标记为已解决，聊天记录仍保留在 Crisp；",
+        "• 本话题及其中的所有消息会被删除，无法恢复；",
+        "• 访客以后再发消息，会新建一个话题。",
+      ].join("\n"),
+      { reply_markup: keyboard },
+    );
+  });
+
   group.on("message", async (ctx) => {
     const msg = ctx.message;
     if (!CONTENT_KEYS.some((key) => key in msg)) return;
@@ -156,6 +174,7 @@ export function registerHandlers(bot: Bot, bridge: Bridge, access: AccessControl
     }
     const data = ctx.callbackQuery.data;
     if (data.startsWith(DRAFT_CALLBACK_PREFIX)) return handleDraft(ctx, data.slice(DRAFT_CALLBACK_PREFIX.length));
+    if (data.startsWith(DELETE_CALLBACK_PREFIX)) return handleDelete(ctx, data.slice(DELETE_CALLBACK_PREFIX.length));
     // "ai:<session>" (current) or "<session>,<bool>" (buttons created by the old Python bot)
     const sessionId = data.startsWith(AI_CALLBACK_PREFIX) ? data.slice(AI_CALLBACK_PREFIX.length) : data.split(",")[0]!;
     const session = bridge.store.get(sessionId);
@@ -170,6 +189,40 @@ export function registerHandlers(bot: Bot, bridge: Bridge, access: AccessControl
     await bridge.setAi(session, !session.aiEnabled);
     await ctx.answerCallbackQuery({ text: `AI 自动回复已${session.aiEnabled ? "开启" : "关闭"}` });
   });
+
+  /** The buttons under the /delete question: "<session>" confirms, "cancel" dismisses. */
+  async function handleDelete(ctx: Context, target: string): Promise<void> {
+    if (target === "cancel") {
+      await ctx.answerCallbackQuery({ text: "已取消" });
+      await ctx.deleteMessage().catch(() => ctx.editMessageReplyMarkup().catch(() => undefined));
+      return;
+    }
+    const session = bridge.store.get(target);
+    const thread = ctx.callbackQuery?.message?.message_thread_id;
+    if (!session || (thread !== undefined && thread !== session.topicId)) {
+      await ctx.answerCallbackQuery({ text: "此会话已删除或已失效" });
+      await ctx.editMessageReplyMarkup().catch(() => undefined);
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: "正在删除…" });
+    let result;
+    try {
+      result = await bridge.deleteConversation(session);
+    } catch (err) {
+      log.warn(`Deleting conversation ${session.sessionId} failed: ${describeError(err)}`);
+      await ctx
+        .editMessageText(`⚠️ 删除失败，话题和 Crisp 会话都未改动：${describeError(err)}`)
+        .catch(() => ctx.reply(`⚠️ 删除失败：${describeError(err)}`).catch(() => undefined));
+      return;
+    }
+    if (result === "deleted") return; // the topic is gone, together with this question
+    await ctx
+      .editMessageText(
+        `⚠️ Crisp 中已标记为已解决，但话题未能删除（${result.closedInstead}），已改为关闭。` +
+          "请在群设置中给 Bot 授予「删除消息」权限后再试。",
+      )
+      .catch((err: unknown) => log.debug(`Could not update the /delete question: ${describeError(err)}`));
+  }
 
   /** "send:<id>" / "drop:<id>" on an AI draft. */
   async function handleDraft(ctx: Context, action: string): Promise<void> {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { WEBSITE, makeBridge, visitor } from "./fakes.js";
+import { WEBSITE, badRequest, makeBridge, visitor } from "./fakes.js";
 
 describe("Bridge", () => {
   it("creates exactly one topic for concurrent first messages, in order", async () => {
@@ -308,5 +308,90 @@ describe("Catch-up robustness", () => {
     ];
     crisp.history.set("s1", [{ from: "user", type: "text", content: "hi", fingerprint: 1, timestamp: now - 60_000 }]);
     expect(await bridge.catchUp()).toBe(1);
+  });
+});
+
+describe("Topics deleted in Telegram and /delete", () => {
+  const resolved = { website_id: WEBSITE, session_id: "session_abc", inbox_id: null, state: "resolved" } as const;
+  const dashboardReply = {
+    website_id: WEBSITE, session_id: "session_abc", inbox_id: null, from: "operator", origin: "chat",
+    type: "text", content: "from the dashboard", fingerprint: 4242, timestamp: 0, user: { nickname: "Carol" },
+  } as const;
+  const created = (telegram: { calls: unknown[][] }) => telegram.calls.filter((c) => c[0] === "createForumTopic").length;
+
+  it("does not bring back a deleted topic when Crisp resolves the conversation", async () => {
+    const { bridge, telegram, store } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    telegram.deletedTopics.add(store.get("session_abc")!.topicId);
+    await bridge.onSessionState(resolved);
+    expect(created(telegram)).toBe(1);
+    expect(store.get("session_abc")).toBeUndefined(); // forgotten
+
+    // The visitor writing again is what opens a new topic.
+    await bridge.onVisitorMessage(visitor("back again"));
+    expect(created(telegram)).toBe(2);
+    expect(telegram.texts().at(-1)).toBe("back again");
+  });
+
+  it("does not bring back a deleted topic for a dashboard reply or a profile update", async () => {
+    const { bridge, telegram, store } = makeBridge();
+    bridge.echoWaitMs = 0;
+    await bridge.onVisitorMessage(visitor("hi"));
+    telegram.deletedTopics.add(store.get("session_abc")!.topicId);
+    // Like Telegram: the header message went away with the topic, so the bridge tries to repost it.
+    telegram.editMessageText = async () => {
+      throw badRequest("message to edit not found", "editMessageText");
+    };
+    await bridge.onSessionUpdated({ website_id: WEBSITE, session_id: "session_abc", inbox_id: null });
+    expect(store.get("session_abc")).toBeUndefined();
+    expect(created(telegram)).toBe(1);
+    await bridge.onOperatorMessage(dashboardReply);
+    expect(created(telegram)).toBe(1);
+    expect(store.get("session_abc")).toBeUndefined();
+  });
+
+  it("mirrors dashboard replies silently", async () => {
+    const { bridge, telegram } = makeBridge();
+    bridge.echoWaitMs = 0;
+    await bridge.onVisitorMessage(visitor("hi"));
+    expect(telegram.lastOptions.disable_notification).toBeUndefined(); // visitor messages do ring
+    await bridge.onOperatorMessage(dashboardReply);
+    expect(telegram.texts().at(-1)).toContain("from the dashboard");
+    expect(telegram.lastOptions.disable_notification).toBe(true);
+  });
+
+  it("/delete resolves in Crisp, deletes the topic and forgets the conversation", async () => {
+    const { bridge, telegram, crisp, store } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    const topic = store.get("session_abc")!.topicId;
+    expect(await bridge.deleteConversation(store.get("session_abc")!)).toBe("deleted");
+    expect(crisp.states).toEqual([["session_abc", "resolved"]]);
+    expect(telegram.calls.at(-1)).toEqual(["deleteForumTopic", topic]);
+    expect(store.get("session_abc")).toBeUndefined();
+    // Crisp's own "resolved" event that follows finds nothing to do.
+    const before = telegram.calls.length;
+    await bridge.onSessionState(resolved);
+    expect(telegram.calls.length).toBe(before);
+  });
+
+  it("/delete changes nothing when Crisp refuses", async () => {
+    const { bridge, telegram, crisp, store } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    crisp.setState = async () => {
+      throw new Error("lacks a required scope (HTTP 403)");
+    };
+    await expect(bridge.deleteConversation(store.get("session_abc")!)).rejects.toThrow(/403/);
+    expect(telegram.calls.some((c) => c[0] === "deleteForumTopic")).toBe(false);
+    expect(store.get("session_abc")).toBeDefined();
+  });
+
+  it("/delete closes the topic instead when the bot may not delete it", async () => {
+    const { bridge, telegram, store } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    telegram.failDelete = "not enough rights to delete the topic";
+    const result = await bridge.deleteConversation(store.get("session_abc")!);
+    expect(result).toEqual({ closedInstead: expect.stringContaining("not enough rights") });
+    expect(telegram.calls.at(-1)?.[0]).toBe("closeForumTopic");
+    expect(store.get("session_abc")?.topicClosed).toBe(true);
   });
 });

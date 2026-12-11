@@ -23,6 +23,7 @@ const COMMANDS = [
   { command: "ai", description: "开关本会话 AI 自动回复" },
   { command: "info", description: "刷新访客信息" },
   { command: "close", description: "结束会话并关闭话题" },
+  { command: "delete", description: "结束会话并删除话题" },
   { command: "help", description: "使用说明" },
 ];
 

@@ -35,6 +35,10 @@ export class FakeTelegram {
     return { message_thread_id: this.nextId++, name, icon_color: 0 };
   }
   lastMarkup: unknown;
+  /** Options of the last successful sendMessage. */
+  lastOptions: Record<string, unknown> = {};
+  /** When set, deleteForumTopic fails with this Telegram error description. */
+  failDelete: string | undefined;
   async sendMessage(_chat: number, text: string, other: { message_thread_id?: number; reply_markup?: unknown } = {}) {
     this.lastMarkup = other.reply_markup;
     if (this.deletedTopics.has(other.message_thread_id!)) throw badRequest("message thread not found");
@@ -43,6 +47,7 @@ export class FakeTelegram {
       throw new Error("network down");
     }
     this.calls.push(["sendMessage", other.message_thread_id, text]);
+    this.lastOptions = other;
     return { message_id: this.nextId++ };
   }
   async sendPhoto(_chat: number, photo: string, other: { message_thread_id?: number } = {}) {
@@ -56,6 +61,12 @@ export class FakeTelegram {
   sendAudio = this.sendDocument;
   async closeForumTopic(_chat: number, thread: number) {
     this.calls.push(["closeForumTopic", thread]);
+    return true as const;
+  }
+  async deleteForumTopic(_chat: number, thread: number) {
+    if (this.failDelete) throw badRequest(this.failDelete, "deleteForumTopic");
+    this.calls.push(["deleteForumTopic", thread]);
+    this.deletedTopics.add(thread);
     return true as const;
   }
   async noop() {
