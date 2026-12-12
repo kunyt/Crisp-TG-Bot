@@ -29,7 +29,7 @@
     "@grammyjs/transformer-throttler": "^1.2.1",
     "crisp-api": "^12.1.5",
     "grammy": "^1.48.0",
-    "openai": "^7.69.0",
+    "openai": "^7.71.0",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
