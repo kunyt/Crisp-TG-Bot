@@ -251,6 +251,7 @@ export class Bridge {
           parse_mode: "HTML",
           reply_markup: this.aiKeyboard(session),
           link_preview_options: { is_disabled: true },
+          disable_notification: true, // the visitor message that follows rings, the header need not
         }),
       );
       session.headerMessageId = msg.message_id;
@@ -863,7 +864,7 @@ export class Bridge {
 
   private async closeTopic(session: Session, notice: string): Promise<void> {
     try {
-      await this.postText(session, notice);
+      await this.postText(session, notice, { silent: true }); // a status line, not a new message to answer
       await this.tg.closeForumTopic(this.groupId, session.topicId);
     } catch (err) {
       if (err instanceof TopicGoneError) return; // deleted in Telegram: already forgotten

@@ -360,6 +360,15 @@ describe("Topics deleted in Telegram and /delete", () => {
     expect(telegram.lastOptions.disable_notification).toBe(true);
   });
 
+  it("closes the topic silently when Crisp resolves the conversation", async () => {
+    const { bridge, telegram } = makeBridge();
+    await bridge.onVisitorMessage(visitor("hi"));
+    await bridge.onSessionState(resolved);
+    expect(telegram.texts().at(-1)).toContain("已解决");
+    expect(telegram.lastOptions.disable_notification).toBe(true);
+    expect(telegram.calls.at(-1)?.[0]).toBe("closeForumTopic");
+  });
+
   it("/delete resolves in Crisp, deletes the topic and forgets the conversation", async () => {
     const { bridge, telegram, crisp, store } = makeBridge();
     await bridge.onVisitorMessage(visitor("hi"));
