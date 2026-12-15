@@ -14,6 +14,20 @@ export function esc(value: unknown): string {
     .replaceAll('"', "&quot;");
 }
 
+/** At most `max` UTF-16 units of `text`, never half an emoji (Telegram rejects invalid Unicode). */
+export function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
+/** Longest link shown as a link; a longer one could be cut inside its HTML tag. */
+const MAX_LINK_LENGTH = 2000;
+const MAX_NAME_LENGTH = 100;
+/** Visitors can set their own profile data: keep one long value from blocking the whole header. */
+const MAX_HEADER_VALUE = 150;
+const MAX_HEADER_KEY = 40;
+
 /** The URL if it is a valid http(s) URL, otherwise undefined (blocks javascript:, tg:, data: ...). */
 export function safeUrl(value: unknown): URL | undefined {
   if (typeof value !== "string") return undefined;
@@ -32,8 +46,10 @@ export function safeUrl(value: unknown): URL | undefined {
  */
 export function visitorLink(rawUrl: unknown, name: string): string {
   const url = safeUrl(rawUrl);
-  if (!url) return `${esc(name || "文件")}（无效链接：${esc(String(rawUrl ?? "").slice(0, 200))}）`;
-  return `<a href="${esc(url.href)}">${esc(name || url.pathname.split("/").pop() || url.host)}</a>（来自 ${esc(url.host)}）`;
+  name = clip(name, MAX_NAME_LENGTH);
+  if (!url) return `${esc(name || "文件")}（无效链接：${esc(clip(String(rawUrl ?? ""), 200))}）`;
+  if (esc(url.href).length > MAX_LINK_LENGTH) return `${esc(name || "文件")}（链接过长，请在 Crisp 中查看，来自 ${esc(url.host)}）`;
+  return `<a href="${esc(url.href)}">${esc(name || clip(url.pathname.split("/").pop() ?? "", MAX_NAME_LENGTH) || url.host)}</a>（来自 ${esc(url.host)}）`;
 }
 
 /**
@@ -48,6 +64,7 @@ export function splitHtml(text: string, limit = TG_TEXT_LIMIT): string[] {
       cut = limit;
       const amp = text.lastIndexOf("&", cut - 1);
       if (amp !== -1 && amp >= cut - 8 && !text.slice(amp, cut).includes(";")) cut = amp;
+      else cut = clip(text, cut).length;
     }
     chunks.push(text.slice(0, cut));
     text = text.slice(cut).replace(/^\n+/, "");
@@ -85,7 +102,7 @@ export function renderHeader(
   const show = new Set(fields);
   const add = (field: HeaderField, icon: string, label: string, value: unknown) => {
     if (!show.has(field) || value === undefined || value === null || value === "") return;
-    lines.push(`${icon} <b>${label}</b>：${esc(value)}`);
+    lines.push(`${icon} <b>${label}</b>：${esc(clip(String(value), MAX_HEADER_VALUE))}`);
   };
 
   add("email", "📧", "邮箱", meta.email);
@@ -103,7 +120,7 @@ export function renderHeader(
   if ("UsedTraffic" in data && "AllTraffic" in data) add("data", "🗒", "流量", `${data.UsedTraffic} / ${data.AllTraffic}`);
   const shown = new Set(["Plan", "UsedTraffic", "AllTraffic"]);
   for (const [key, value] of Object.entries(data).slice(0, 12)) {
-    if (!shown.has(key)) add("data", "▫️", esc(key), value);
+    if (!shown.has(key)) add("data", "▫️", esc(clip(key, MAX_HEADER_KEY)), value);
   }
 
   lines.push(`\n<a href="${esc(dashboardUrl(websiteId, sessionId))}">在 Crisp 中打开</a>`);

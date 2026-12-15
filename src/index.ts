@@ -1,10 +1,13 @@
 /** Entry point: `node dist/index.js` (or `npm start`). */
 import { createApp } from "./app.js";
 import { ConfigError, loadConfig } from "./config.js";
-import { createLogger, describeError, setLogLevel } from "./logger.js";
+import { createLogger, describeError, setLogLevel, setLogSecrets } from "./logger.js";
 import { applyNetworkPreferences } from "./network.js";
 
 const log = createLogger("main");
+
+/** A shutdown that has not finished by then is cut short, so a supervisor can always restart us. */
+const SHUTDOWN_LIMIT_MS = 20_000;
 
 async function main(): Promise<number> {
   let cfg;
@@ -18,6 +21,7 @@ async function main(): Promise<number> {
     throw err;
   }
   setLogLevel(cfg.app.logLevel);
+  setLogSecrets([cfg.bot.token, cfg.crisp.key, cfg.openai.apiKey, cfg.easyimages.apiToken]);
   // Servers often run in UTC; operators read replay times and the AI daily limit in local time.
   if (cfg.app.timezone) process.env.TZ = cfg.app.timezone;
   applyNetworkPreferences(cfg.bot);
@@ -28,6 +32,10 @@ async function main(): Promise<number> {
     if (stopping) return;
     stopping = true;
     log.info(`${reason}, shutting down`);
+    setTimeout(() => {
+      log.error(`Shutdown did not finish within ${SHUTDOWN_LIMIT_MS / 1000}s, exiting anyway`);
+      process.exit(code || 1);
+    }, SHUTDOWN_LIMIT_MS).unref();
     await app.stop().catch((err: unknown) => log.warn(`Error while stopping: ${describeError(err)}`));
     process.exit(code);
   };

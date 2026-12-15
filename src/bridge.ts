@@ -5,7 +5,7 @@ import type { AIResponderLike } from "./ai.js";
 import type { AutoReplier } from "./autoreply.js";
 import type { Config } from "./config.js";
 import type { CrispGateway } from "./crisp.js";
-import { TG_CAPTION_LIMIT, esc, formatTimestamp, renderHeader, safeUrl, splitHtml, topicName, visitorLink } from "./formatting.js";
+import { TG_CAPTION_LIMIT, clip, esc, formatTimestamp, renderHeader, safeUrl, splitHtml, topicName, visitorLink } from "./formatting.js";
 import { type Bytes, ImageUploadError, type ImageUploader } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
 import { KeyedMutex } from "./mutex.js";
@@ -93,6 +93,10 @@ const isThreadGone = (err: unknown) => {
   const error = tgError(err);
   return Boolean(error && THREAD_GONE.some((marker) => error.includes(marker)));
 };
+
+/** Telegram will never accept this content, so sending it again cannot help. */
+const CONTENT_REJECTED = /can't parse|text is empty|must be non-empty|too long|encoded in utf-8/;
+const isContentRejected = (err: unknown) => CONTENT_REJECTED.test(tgError(err) ?? "");
 
 /**
  * The topic was deleted in Telegram and the message was not from the visitor, so it was not
@@ -398,13 +402,13 @@ export class Bridge {
       const url = safeUrl(file.url);
       // Only http(s) links are fetched or shown as links; anything else is shown as text.
       if (!url) return this.postText(session, `${prefix}📎 ${visitorLink(file.url, String(file.name ?? ""))}`, opts);
-      const mime = file.type ?? "";
+      const mime = String(file.type ?? "");
       const media: MediaKind =
         kind !== "file" ? kind : mime.startsWith("image/") && !mime.endsWith("gif") ? "photo" : "document";
       return this.postMedia(session, media, url, String(file.name ?? ""), prefix, opts);
     }
-    const summary = typeof content === "string" ? content : JSON.stringify(content);
-    return this.postText(session, `${prefix}<i>[${esc(kind)}]</i> ${esc(summary.slice(0, 500))}`, opts);
+    const summary = typeof content === "string" ? content : (JSON.stringify(content) ?? "");
+    return this.postText(session, `${prefix}<i>[${esc(kind)}]</i> ${esc(clip(summary, 500))}`, opts);
   }
 
   // ================================================================ Crisp -> Telegram
@@ -477,7 +481,14 @@ export class Bridge {
       if (texts.length === 0) return;
       const run = texts;
       texts = [];
-      await this.postText(session, run.map((i) => this.replayLabel(i) + esc(i.msg.content)).join("\n"), { recreate: true });
+      const lines = run.map((i) => this.replayLabel(i) + esc(i.msg.content));
+      try {
+        await this.postText(session, lines.join("\n"), { recreate: true });
+      } catch (err) {
+        if (!isContentRejected(err)) throw err;
+        // One of them is the problem: send them one by one so the others still arrive.
+        for (const line of lines) await this.postAcceptable(session, () => this.postText(session, line, { recreate: true }));
+      }
       await this.markDelivered(sessionId, run);
     };
     for (const item of items) {
@@ -488,12 +499,10 @@ export class Bridge {
       }
       await flushTexts();
       const label = this.replayLabel(item);
-      if (!isText(item.msg)) {
-        await this.postContent(session, item.msg.type ?? "text", item.msg.content, label, { recreate: true });
-      } else if (String(item.msg.content).trim()) {
-        await this.postText(session, label + esc(item.msg.content), { recreate: true });
-      }
-      for (const file of files) await this.postContent(session, "file", file, label, { recreate: true });
+      const post = (kind: string, content: unknown) =>
+        this.postAcceptable(session, () => this.postContent(session, kind, content, label, { recreate: true }));
+      if (!isText(item.msg) || String(item.msg.content).trim()) await post(item.msg.type ?? "text", item.msg.content);
+      for (const file of files) await post("file", file);
       await this.markDelivered(sessionId, [item]);
     }
     await flushTexts();
@@ -504,6 +513,20 @@ export class Bridge {
       (i) => isText(i.msg) && (!i.replayed || now - (i.msg.timestamp ?? 0) < REPLAY_ANSWER_MAX_AGE_MS),
     );
     if (answerable.length) await this.autoAnswer(session, answerable.map((i) => String(i.msg.content)).join("\n"));
+  }
+
+  /**
+   * Post visitor content. When Telegram refuses the content itself, point to Crisp instead:
+   * retrying would fail every time and repeat whatever was posted before it.
+   */
+  private async postAcceptable(session: Session, post: () => Promise<void>): Promise<void> {
+    try {
+      await post();
+    } catch (err) {
+      if (!isContentRejected(err)) throw err;
+      log.warn(`Telegram refused a visitor message of ${session.sessionId}: ${describeError(err)}`);
+      await this.postText(session, "⚠️ 有一条访客消息无法在 Telegram 显示，请在 Crisp 中查看", { recreate: true });
+    }
   }
 
   private replayLabel(item: InboxItem): string {
@@ -645,6 +668,11 @@ export class Bridge {
     const result = await this.ai.reply(sid, text);
     if ("limited" in result) return this.noticeLimit(session, result.limited);
     if (!("answer" in result)) return;
+    if (!this.store.get(sid)?.aiEnabled) {
+      // An operator replied or turned the AI off while it was thinking.
+      this.ai.retract(sid, result.answer);
+      return;
+    }
     const lower = result.answer.toLowerCase();
     const blocked = this.cfg.openai.blockedWords.find((word) => lower.includes(word.toLowerCase()));
     if (blocked || this.cfg.openai.mode === "draft") {
@@ -682,7 +710,7 @@ export class Bridge {
   /** Post an AI answer for an operator to approve; nothing reaches the visitor yet. */
   private async postDraft(session: Session, text: string, note?: string): Promise<void> {
     const id = this.store.addDraft(session.sessionId, text);
-    const shown = text.length > 3500 ? `${text.slice(0, 3500)}…` : text;
+    const shown = text.length > 3500 ? `${clip(text, 3500)}…` : text;
     const html = `<b>🤖 AI 草稿</b>${note ? `（${esc(note)}）` : ""}\n${esc(shown)}\n\n<i>访客还看不到，确认后才会发送</i>`;
     const keyboard = new InlineKeyboard()
       .text("✅ 发送给访客", `${DRAFT_CALLBACK_PREFIX}send:${id}`)
@@ -810,7 +838,10 @@ export class Bridge {
     if (this.ai && text) this.ai.remember(session.sessionId, "assistant", text);
     if (session.aiEnabled && this.cfg.openai.pauseOnOperatorReply) {
       await this.setAi(session, false);
-      await this.postText(session, "🤖 人工客服已介入，本会话 AI 自动回复已暂停（/ai 可重新开启）");
+      // The visitor already has the reply: a failed notice must not be reported as a failed reply.
+      await this.postText(session, "🤖 人工客服已介入，本会话 AI 自动回复已暂停（/ai 可重新开启）").catch((err: unknown) =>
+        log.warn(`Could not post the AI pause notice for ${session.sessionId}: ${describeError(err)}`),
+      );
     }
   }
 
@@ -837,8 +868,9 @@ export class Bridge {
    * be deleted (the bot lacks the "delete messages" right), it is closed instead.
    */
   async deleteConversation(session: Session): Promise<DeleteResult> {
-    await this.crisp.setState(session.sessionId, "resolved"); // on failure nothing is deleted
     return this.mutex.run(session.sessionId, async () => {
+      // Inside the lock, so Crisp's own "resolved" event does not close the topic first.
+      await this.crisp.setState(session.sessionId, "resolved"); // on failure nothing is deleted
       const current = this.store.get(session.sessionId);
       if (!current) return "deleted";
       try {
@@ -896,12 +928,19 @@ export class Bridge {
   }
 
   async expireIdleSessions(maxIdleDays: number): Promise<number> {
-    const expired = this.store.idleSince(Date.now() / 1000 - maxIdleDays * 86400);
-    for (const session of expired) {
-      if (!session.topicClosed) await this.tg.closeForumTopic(this.groupId, session.topicId).catch(() => undefined);
-      this.forget(session.sessionId);
+    const before = Date.now() / 1000 - maxIdleDays * 86400;
+    let expired = 0;
+    for (const { sessionId } of this.store.idleSince(before)) {
+      await this.mutex.run(sessionId, async () => {
+        // Closing many topics takes a while: the visitor may have written again since the query.
+        const session = this.store.get(sessionId);
+        if (!session || session.lastActivity >= before) return;
+        if (!session.topicClosed) await this.tg.closeForumTopic(this.groupId, session.topicId).catch(() => undefined);
+        this.forget(sessionId);
+        expired++;
+      });
     }
-    if (expired.length) log.info(`Forgot ${expired.length} conversations idle for more than ${maxIdleDays} days`);
-    return expired.length;
+    if (expired) log.info(`Forgot ${expired} conversations idle for more than ${maxIdleDays} days`);
+    return expired;
   }
 }

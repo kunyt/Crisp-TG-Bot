@@ -1,6 +1,7 @@
 /** AI replies through any OpenAI-compatible chat completions API, with usage limits. */
 import OpenAI from "openai";
 import type { Config } from "./config.js";
+import { clip } from "./formatting.js";
 import { createLogger, describeError } from "./logger.js";
 
 const log = createLogger("ai");
@@ -55,7 +56,7 @@ export class AIResponder implements AIResponderLike {
   }
 
   private clip(text: string): string {
-    return text.length > this.cfg.maxInputChars ? text.slice(0, this.cfg.maxInputChars) + "…" : text;
+    return text.length > this.cfg.maxInputChars ? clip(text, this.cfg.maxInputChars) + "…" : text;
   }
 
   remember(sessionId: string, role: "user" | "assistant", content: string): void {

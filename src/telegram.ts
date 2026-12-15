@@ -3,7 +3,7 @@ import { type Bot, type Context, InlineKeyboard } from "grammy";
 import type { Message } from "grammy/types";
 import type { AccessControl } from "./access.js";
 import { AI_CALLBACK_PREFIX, type Bridge, DELETE_CALLBACK_PREFIX, DRAFT_CALLBACK_PREFIX } from "./bridge.js";
-import { esc, HELP_TEXT } from "./formatting.js";
+import { clip, esc, HELP_TEXT } from "./formatting.js";
 import type { Bytes } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
 import { toCrispMarkdown } from "./markdown.js";
@@ -148,7 +148,15 @@ export function registerHandlers(bot: Bot, bridge: Bridge, access: AccessControl
         const filename = imageDoc?.file_name ?? `${source.file_unique_id}.jpg`;
         const mime = imageDoc?.mime_type ?? "image/jpeg";
         await bridge.operatorImage(session, await downloadFile(source.file_id), filename, mime, name);
-        if (msg.caption) await bridge.operatorText(session, toCrispMarkdown(msg.caption, msg.caption_entities), name);
+        if (msg.caption) {
+          try {
+            await bridge.operatorText(session, toCrispMarkdown(msg.caption, msg.caption_entities), name);
+          } catch (err) {
+            log.warn(`Image caption to ${session.sessionId} failed: ${describeError(err)}`);
+            await ctx.reply(`⚠️ 图片已发给访客，但说明文字发送失败：${describeError(err)}`);
+            return;
+          }
+        }
       } else {
         await ctx.reply("⚠️ 暂不支持转发此类消息，请发送文字或图片。");
         return;
@@ -235,7 +243,7 @@ export function registerHandlers(bot: Bot, bridge: Bridge, access: AccessControl
       else status = bridge.dropDraft(id) ? `🗑 已由 ${name} 忽略，访客未收到` : "";
     } catch (err) {
       log.warn(`Sending AI draft ${id} failed: ${describeError(err)}`);
-      return void (await ctx.answerCallbackQuery({ text: `发送失败：${describeError(err)}`.slice(0, 190), show_alert: true }));
+      return void (await ctx.answerCallbackQuery({ text: clip(`发送失败：${describeError(err)}`, 190), show_alert: true }));
     }
     if (!status) {
       await ctx.answerCallbackQuery({ text: "此草稿已被处理或已过期" });

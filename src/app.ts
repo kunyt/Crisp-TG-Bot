@@ -14,6 +14,7 @@ import { type Config, ConfigError, aiEnabled, databasePath, imagesEnabled } from
 import { type CrispHandlers, CrispService } from "./crisp.js";
 import { EasyImagesUploader } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
+import { networkRetry } from "./retry.js";
 import { DatabaseLockedError, SchemaVersionError, SessionStore } from "./store.js";
 import { registerHandlers, updateKey } from "./telegram.js";
 
@@ -52,7 +53,8 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
   // getUpdates long-polls for 30s; anything slower than a minute is treated as failed
   // (grammY's default of 500s could hold a conversation's lock for minutes).
   const bot = new Bot(cfg.bot.token, { client: { timeoutSeconds: 60 } });
-  bot.api.config.use(autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 30 }));
+  bot.api.config.use(networkRetry());
+  bot.api.config.use(autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 30, rethrowHttpErrors: true }));
   bot.api.config.use(apiThrottler());
   // Installed last = outermost: counts calls before the throttler queues them.
   bot.api.config.use(createBacklogMonitor(cfg.bot.groupId).transformer);
@@ -143,15 +145,15 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
       }, 30_000),
     );
     const maintenance = () => {
-      const cutoff = Date.now() / 1000 - FORWARDED_RETENTION_DAYS * 86400;
-      const pruned = (store?.pruneForwarded(cutoff) ?? 0) + (store?.pruneDrafts(cutoff) ?? 0);
-      if (pruned) log.debug(`Pruned ${pruned} old delivery records and AI drafts`);
       try {
+        const cutoff = Date.now() / 1000 - FORWARDED_RETENTION_DAYS * 86400;
+        const pruned = (store?.pruneForwarded(cutoff) ?? 0) + (store?.pruneDrafts(cutoff) ?? 0);
+        if (pruned) log.debug(`Pruned ${pruned} old delivery records and AI drafts`);
         // Once a day is enough; the file name carries the date, so later runs that day overwrite it.
         const file = store?.backup(path.join(cfg.app.dataDir, "backups"), BACKUPS_KEPT);
         if (file) log.debug(`Database backed up to ${file}`);
       } catch (err) {
-        log.warn(`Database backup failed: ${describeError(err)}`);
+        log.warn(`Database cleanup or backup failed: ${describeError(err)}`);
       }
       if (cfg.app.sessionExpireDays > 0) {
         void bridge.expireIdleSessions(cfg.app.sessionExpireDays).catch((err: unknown) => log.error("Expiry failed", err));
@@ -165,7 +167,10 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
 
     // Pending updates are kept (no drop) so replies sent while the bot restarted are not lost.
     await bot.api.deleteWebhook({ drop_pending_updates: false });
-    runner = run(bot, { runner: { fetch: { allowed_updates: ["message", "edited_message", "callback_query"] }, silent: true } });
+    // Fixed interval: the runner's default doubles without limit while Telegram answers with errors.
+    runner = run(bot, {
+      runner: { fetch: { allowed_updates: ["message", "edited_message", "callback_query"] }, retryInterval: 3000, silent: true },
+    });
     log.info("Telegram polling started");
     // The runner task only settles when polling ends: by stop(), or on a fatal error such as a
     // revoked token (401) or a second instance polling the same bot (409). Without polling the
