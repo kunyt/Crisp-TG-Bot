@@ -87,7 +87,8 @@ export function registerHandlers(bot: Bot, bridge: Bridge, access: AccessControl
   group.command("info", async (ctx) => {
     const session = await commandSession(ctx);
     if (!session) return;
-    await bridge.repostHeader(session); // fresh header at the bottom of the topic, old one unpinned
+    // Fresh header at the bottom of the topic, old one unpinned.
+    if (!(await bridge.repostHeader(session))) await ctx.reply("⚠️ 暂时无法从 Crisp 读取访客信息，请稍后再试。");
   });
 
   group.command("close", async (ctx) => {

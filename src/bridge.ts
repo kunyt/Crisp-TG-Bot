@@ -246,7 +246,7 @@ export class Bridge {
   }
 
   private async postHeader(session: Session, meta?: ConversationMeta): Promise<void> {
-    meta ??= await this.fetchMeta(session.sessionId);
+    meta ??= (await this.fetchMeta(session.sessionId)) ?? {};
     const text = renderHeader(meta, session.nickname, this.websiteId, session.sessionId, this.cfg.bot.headerFields);
     try {
       const msg = await this.sendToTopic(session, (thread) =>
@@ -269,17 +269,22 @@ export class Bridge {
     }
   }
 
-  private async fetchMeta(sessionId: string): Promise<ConversationMeta> {
+  private async fetchMeta(sessionId: string): Promise<ConversationMeta | undefined> {
     try {
       return await this.crisp.getMeta(sessionId);
     } catch (err) {
       log.warn(`Could not load visitor info for ${sessionId}: ${describeError(err)}`);
-      return {};
+      return undefined;
     }
   }
 
   async refreshHeader(session: Session): Promise<void> {
     const meta = await this.fetchMeta(session.sessionId);
+    if (!meta) return; // keep the header we have rather than replace it with an empty one
+    await this.applyHeader(session, meta);
+  }
+
+  private async applyHeader(session: Session, meta: ConversationMeta): Promise<void> {
     const nickname = meta.nickname?.trim();
     if (nickname && nickname !== session.nickname) {
       session.nickname = topicName(nickname, session.sessionId);
@@ -304,16 +309,22 @@ export class Bridge {
     }
   }
 
-  /** Post a fresh header at the bottom of the topic and unpin the old one (`/info`). */
-  async repostHeader(session: Session): Promise<void> {
+  /**
+   * Post a fresh header at the bottom of the topic and unpin the old one (`/info`).
+   * Returns false, changing nothing, when Crisp did not provide the visitor's details.
+   */
+  async repostHeader(session: Session): Promise<boolean> {
+    const meta = await this.fetchMeta(session.sessionId);
+    if (!meta) return false;
     const old = session.headerMessageId;
     session.headerMessageId = null;
-    await this.refreshHeader(session);
+    await this.applyHeader(session, meta);
     if (old && old !== session.headerMessageId) {
       await this.tg
         .unpinChatMessage(this.groupId, old)
         .catch((err: unknown) => log.debug(`Could not unpin the old header: ${describeError(err)}`));
     }
+    return true;
   }
 
   private async reopen(session: Session): Promise<void> {
@@ -565,9 +576,10 @@ export class Bridge {
 
   /**
    * Replay visitor messages that never reached Telegram: those sent while the RTM socket was down
-   * (restart, network loss) or whose delivery failed. Run after every (re)connect.
+   * (restart, network loss) or whose delivery failed. Run after every (re)connect, and regularly
+   * with `minAgeMs`, which leaves out messages whose live event may still arrive.
    */
-  async catchUp(): Promise<number> {
+  async catchUp(minAgeMs = 0): Promise<number> {
     if (this.catchUpRunning) {
       this.catchUpAgain = true;
       return 0;
@@ -577,7 +589,8 @@ export class Bridge {
     try {
       do {
         this.catchUpAgain = false;
-        replayed += await this.catchUpOnce();
+        replayed += await this.catchUpOnce(minAgeMs);
+        minAgeMs = 0; // asked for again by a reconnect
       } while (this.catchUpAgain);
     } catch (err) {
       this.deliveryFailed = true;
@@ -589,7 +602,7 @@ export class Bridge {
     return replayed;
   }
 
-  private async catchUpOnce(): Promise<number> {
+  private async catchUpOnce(minAgeMs: number): Promise<number> {
     const marker = Number(this.store.getMeta(MARKER_KEY) ?? 0);
     if (!marker) {
       // First start: nothing was missed yet, start tracking from now.
@@ -598,7 +611,7 @@ export class Bridge {
     }
     const since = Math.max(marker - CATCH_UP_OVERLAP_MS, Date.now() - CATCH_UP_MAX_WINDOW_MS);
 
-    // Conversations come newest-updated first; stop once a whole page is older than `since`.
+    // Conversations come newest-updated first; stop once a page reaches ones older than `since`.
     const sessionIds: string[] = [];
     for (let page = 1; page <= CATCH_UP_MAX_PAGES; page++) {
       const conversations = await this.crisp.listRecentConversations(page);
@@ -607,14 +620,14 @@ export class Bridge {
       // Only stop early when the list really is newest first; otherwise keep scanning (up to the cap).
       const first = conversations[0]?.updated_at ?? 0;
       const newestFirst = first >= (conversations.at(-1)?.updated_at ?? 0);
-      if (conversations.length === 0 || (recent.length === 0 && newestFirst)) break;
+      if (conversations.length === 0 || (recent.length < conversations.length && newestFirst)) break;
       if (page === CATCH_UP_MAX_PAGES) log.warn(`Catch-up stopped after ${page} pages of conversations`);
     }
 
     this.deliveryFailed = false; // failures while replaying set it again
     const queued: Promise<void>[] = [];
     for (const sessionId of new Set(sessionIds)) {
-      for (const msg of await this.missedMessages(sessionId, since)) {
+      for (const msg of await this.missedMessages(sessionId, since, minAgeMs)) {
         queued.push(this.enqueueVisitor(msg, true));
       }
     }
@@ -623,7 +636,7 @@ export class Bridge {
     return queued.length;
   }
 
-  private async missedMessages(sessionId: string, since: number): Promise<VisitorMessage[]> {
+  private async missedMessages(sessionId: string, since: number, minAgeMs: number): Promise<VisitorMessage[]> {
     const found = new Map<number, VisitorMessage>();
     // Page backwards from the newest message until the page reaches `since`.
     let before: number | undefined;
@@ -634,6 +647,7 @@ export class Bridge {
       for (const m of messages) {
         oldest = Math.min(oldest, m.timestamp ?? 0);
         if (m.from !== "user" || m.fingerprint === undefined || (m.timestamp ?? 0) < since) continue;
+        if (minAgeMs && Date.now() - (m.timestamp ?? 0) < minAgeMs) continue;
         if (this.store.wasForwarded(sessionId, m.fingerprint)) continue;
         found.set(m.fingerprint, {
           website_id: this.websiteId,

@@ -63,6 +63,13 @@ process.on("uncaughtException", (err) => {
   process.exit(1);
 });
 
-main().then((code) => {
-  if (code >= 0) process.exit(code);
-});
+main().then(
+  (code) => {
+    if (code >= 0) process.exit(code);
+  },
+  (err: unknown) => {
+    // Without this the process would end with code 0 and never be restarted.
+    log.error(`Startup failed: ${describeError(err)}`, err);
+    process.exit(1);
+  },
+);

@@ -123,6 +123,27 @@ function intList(value: unknown): number[] {
   return items.map((x) => String(x).trim()).filter(Boolean).map((x) => int(x, "bot.admins"));
 }
 
+/** YAML error messages quote the source, which can be the line with the token: report only the place. */
+function parseYaml(text: string, what: string): unknown {
+  try {
+    return YAML.parse(text) ?? {};
+  } catch (err) {
+    if (!(err instanceof YAML.YAMLError)) throw err;
+    const at = err.linePos?.[0];
+    throw new ConfigError(
+      `${what} is not valid YAML${at ? ` near line ${at.line}, column ${at.col}` : ""} (${err.code}): check quotes, colons and indentation`,
+    );
+  }
+}
+
+function readConfigFile(file: string): string {
+  try {
+    return readFileSync(file, "utf8");
+  } catch (err) {
+    throw new ConfigError(`Cannot read ${file}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 function rules(value: unknown): Record<string, string> {
   if (isEmpty(value)) return {};
   if (typeof value === "string") {
@@ -131,7 +152,7 @@ function rules(value: unknown): Record<string, string> {
       .split(/\r?\n/)
       .map((line) => line.replaceAll("\\0", "").trim())
       .join("\n");
-    value = YAML.parse(cleaned) ?? {};
+    value = parseYaml(cleaned, "AUTOREPLY");
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new ConfigError("autoreply rules must be a mapping of 'keywords' -> 'reply'");
@@ -145,8 +166,8 @@ export function loadConfig(file?: string, env: Env = process.env): Config {
   const configFile = file ?? env.CONFIG_FILE ?? "config.yml";
   let raw: Section = {};
   if (configFile && existsSync(configFile)) {
-    const parsed: unknown = YAML.parse(readFileSync(configFile, "utf8")) ?? {};
-    if (typeof parsed !== "object" || Array.isArray(parsed)) throw new ConfigError(`${configFile} must contain a mapping`);
+    const parsed = parseYaml(readConfigFile(configFile), configFile);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new ConfigError(`${configFile} must contain a mapping`);
     raw = parsed as Section;
   }
   const section = (name: string) => (raw[name] ?? {}) as Section;

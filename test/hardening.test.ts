@@ -1,14 +1,18 @@
-/** Regression tests for the pre-production review (docs/AUDIT.md, section 九). */
+/** Regression tests for the pre-production review (docs/AUDIT.md, sections 九 and 十). */
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { run } from "@grammyjs/runner";
 import { Bot } from "grammy";
 import { expect, it, vi } from "vitest";
 import { renderHeader, splitHtml, visitorLink } from "../src/formatting.js";
 import { createLogger, redact, setLogSecrets } from "../src/logger.js";
-import { networkRetry } from "../src/retry.js";
-import { badRequest, makeBridge, visitor } from "./fakes.js";
+import { messageThrottler, networkRetry } from "../src/retry.js";
+import { WEBSITE, badRequest, makeBridge, visitor } from "./fakes.js";
 
 /** A Telegram stand-in on localhost that drops every connection while `down` is set. */
 async function fakeTelegramServer() {
@@ -142,4 +146,63 @@ it("/delete does not first close the topic via Crisp's own event", async () => {
   };
   await bridge.deleteConversation(store.get("session_abc")!);
   expect(telegram.calls.map((c) => c[0])).not.toContain("closeForumTopic");
+});
+
+// ---------------------------------------------------------------- second review (section 十)
+
+it("exits with 2 and shows no secrets when config.yml is broken", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "crisp-tg-"));
+  const file = path.join(dir, "config.yml");
+  writeFileSync(file, "bot:\n  token: 999999:FAKETOKENVALUE: x\n");
+  const run = (target: string) =>
+    spawnSync(process.execPath, ["--import", "tsx", "src/index.ts"], { env: { ...process.env, CONFIG_FILE: target }, encoding: "utf8" });
+  const broken = run(file);
+  expect(broken.status).toBe(2);
+  expect(broken.stderr).toContain("line 2");
+  expect(broken.stderr).not.toContain("FAKETOKEN");
+  expect(run(dir).status).toBe(2); // unreadable
+  rmSync(dir, { recursive: true });
+}, 30_000);
+
+it("keeps the visitor details when a refresh cannot load them", async () => {
+  const { bridge, store, telegram, crisp } = makeBridge();
+  await bridge.onVisitorMessage(visitor("hi"));
+  const edits: string[] = [];
+  (telegram as any).editMessageText = async (_c: number, _m: number, text: string) => void edits.push(text);
+  crisp.getMeta = async () => {
+    throw new Error("HTTP 500");
+  };
+  await bridge.onSessionUpdated({ website_id: WEBSITE, session_id: "session_abc" } as never);
+  expect(edits).toEqual([]);
+  const before = telegram.calls.length;
+  expect(await bridge.repostHeader(store.get("session_abc")!)).toBe(false);
+  expect(telegram.calls.length).toBe(before);
+});
+
+it("the regular check finds a message whose live event never came, once, and leaves new ones alone", async () => {
+  const { bridge, telegram, crisp } = makeBridge();
+  await bridge.catchUp();
+  const now = Date.now();
+  crisp.conversations = [{ session_id: "s1", updated_at: now }];
+  crisp.history.set("s1", [
+    { from: "user", type: "text", content: "lost", fingerprint: 7, timestamp: now - 60_000 },
+    { from: "user", type: "text", content: "just sent", fingerprint: 8, timestamp: now },
+  ]);
+  bridge.checkpoint();
+  expect(await bridge.catchUp(30_000)).toBe(1);
+  expect(telegram.texts().at(-1)).toContain("lost");
+  expect(await bridge.catchUp(30_000)).toBe(0);
+});
+
+it("reactions and permission checks do not wait behind queued messages", async () => {
+  const throttle = messageThrottler();
+  const done: string[] = [];
+  const prev = (async (method: string) => (done.push(method), { ok: true, result: true })) as never;
+  for (let i = 0; i < 3; i++) void throttle(prev, "sendMessage", { chat_id: -1, text: "x" });
+  void throttle(prev, "setMessageReaction", { chat_id: -1, message_id: 1 });
+  void throttle(prev, "getChatAdministrators", { chat_id: -1 });
+  await sleep(200);
+  expect(done).toContain("setMessageReaction");
+  expect(done).toContain("getChatAdministrators");
+  expect(done.filter((m) => m === "sendMessage")).toHaveLength(1); // messages are still paced
 });

@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { type RunnerHandle, run, sequentialize } from "@grammyjs/runner";
-import { apiThrottler } from "@grammyjs/transformer-throttler";
 import { Bot } from "grammy";
 import { AccessControl } from "./access.js";
 import { AIResponder } from "./ai.js";
@@ -14,7 +13,7 @@ import { type Config, ConfigError, aiEnabled, databasePath, imagesEnabled } from
 import { type CrispHandlers, CrispService } from "./crisp.js";
 import { EasyImagesUploader } from "./images.js";
 import { createLogger, describeError } from "./logger.js";
-import { networkRetry } from "./retry.js";
+import { messageThrottler, networkRetry } from "./retry.js";
 import { DatabaseLockedError, SchemaVersionError, SessionStore } from "./store.js";
 import { registerHandlers, updateKey } from "./telegram.js";
 
@@ -38,8 +37,15 @@ export interface AppOptions {
   onFatal?: (err: unknown) => void;
 }
 
-/** How often to retry visitor messages that could not be forwarded. */
-const RETRY_INTERVAL_MS = 5 * 60_000;
+/**
+ * How often to compare with Crisp's history. Retries failed messages, and finds those whose live
+ * event never arrived although the socket was up (e.g. sent before a reconnect had subscribed).
+ */
+const RECONCILE_INTERVAL_MS = 5 * 60_000;
+/** Leave newer messages to their live event, which may still be on its way. */
+const RECONCILE_MIN_AGE_MS = 30_000;
+/** Longest wait for work in progress when stopping. */
+const DRAIN_LIMIT_MS = 10_000;
 /** How often to record that every visitor message so far has been delivered. */
 const CHECKPOINT_INTERVAL_MS = 60_000;
 /** Delivery records are kept this long to dedupe replays. */
@@ -55,7 +61,7 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
   const bot = new Bot(cfg.bot.token, { client: { timeoutSeconds: 60 } });
   bot.api.config.use(networkRetry());
   bot.api.config.use(autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 30, rethrowHttpErrors: true }));
-  bot.api.config.use(apiThrottler());
+  bot.api.config.use(messageThrottler());
   // Installed last = outermost: counts calls before the throttler queues them.
   bot.api.config.use(createBacklogMonitor(cfg.bot.groupId).transformer);
 
@@ -135,8 +141,8 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
     timers.push(
       setInterval(() => bridge.checkpoint(), CHECKPOINT_INTERVAL_MS),
       setInterval(() => {
-        if (bridge.needsCatchUp && crisp.connected) void bridge.catchUp();
-      }, RETRY_INTERVAL_MS),
+        if (crisp.connected) void bridge.catchUp(bridge.needsCatchUp ? 0 : RECONCILE_MIN_AGE_MS);
+      }, RECONCILE_INTERVAL_MS),
       setInterval(() => {
         const down = crisp.disconnectedForMs;
         if (down > RTM_DOWN_LIMIT_MS) {
@@ -191,9 +197,12 @@ export function createApp(cfg: Config, opts: AppOptions = {}): App {
     stopping = true;
     for (const timer of timers) clearTimeout(timer); // clears intervals too
     // Stop taking new work, let what is in flight finish, then close the database.
+    const deadline = Date.now() + DRAIN_LIMIT_MS;
     if (runner?.isRunning()) await runner.stop();
     crisp.close();
-    if (activeBridge && !(await activeBridge.idle(10_000))) log.warn("Stopped while some messages were still being sent");
+    // Telegram will not deliver these updates again: finish the operator replies already received.
+    while (runner && runner.size() > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (activeBridge && !(await activeBridge.idle(Math.max(deadline - Date.now(), 0)))) log.warn("Stopped while some messages were still being sent");
     store?.close();
   }
 

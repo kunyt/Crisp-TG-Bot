@@ -4,7 +4,10 @@
  * @grammyjs/auto-retry doubles its delay up to one hour and logs nothing, so after a long outage
  * the bot could stay silent for up to another hour. Here the delay is capped, and the outage and
  * the recovery are logged. Rate limits and 5xx answers are still left to auto-retry.
+ *
+ * Also holds the send throttler setup.
  */
+import { apiThrottler } from "@grammyjs/transformer-throttler";
 import { HttpError, type Transformer } from "grammy";
 import { createLogger, describeError } from "./logger.js";
 
@@ -50,4 +53,17 @@ export function networkRetry(opts: { firstDelayMs?: number; maxDelayMs?: number 
       }
     }
   };
+}
+
+/** Calls that post no message, so they do not use up Telegram's limit of about 20 per minute in a group. */
+const UNTHROTTLED = new Set(["setMessageReaction", "getChatAdministrators", "getChat", "unpinChatMessage", "deleteMessage"]);
+
+/**
+ * The standard throttler queues every call that names a chat. Permission checks and the 👌 on a
+ * reply would then wait behind (and take slots from) visitor messages, so they skip the queue.
+ */
+export function messageThrottler(): Transformer {
+  const throttled = apiThrottler();
+  return (prev, method, payload, signal) =>
+    UNTHROTTLED.has(method) ? prev(method, payload, signal) : throttled(prev, method, payload, signal);
 }
