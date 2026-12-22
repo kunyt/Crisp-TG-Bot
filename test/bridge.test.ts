@@ -360,6 +360,19 @@ describe("Topics deleted in Telegram and /delete", () => {
     expect(telegram.lastOptions.disable_notification).toBe(true);
   });
 
+  it("copies automatic replies silently, but rings when one could not be sent", async () => {
+    const { bridge, telegram, crisp } = makeBridge({ rules: { 价格: "见官网", 退款: "请稍等" } });
+    await bridge.onVisitorMessage(visitor("价格"));
+    expect(telegram.texts().at(-1)).toContain("见官网");
+    expect(telegram.lastOptions.disable_notification).toBe(true);
+    crisp.sendText = async () => {
+      throw new Error("HTTP 500");
+    };
+    await bridge.onVisitorMessage(visitor("退款"));
+    expect(telegram.texts().at(-1)).toContain("发送失败");
+    expect(telegram.lastOptions.disable_notification).toBeUndefined();
+  });
+
   it("closes the topic silently when Crisp resolves the conversation", async () => {
     const { bridge, telegram } = makeBridge();
     await bridge.onVisitorMessage(visitor("hi"));

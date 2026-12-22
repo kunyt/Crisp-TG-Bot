@@ -707,7 +707,8 @@ export class Bridge {
       log.error(`Could not deliver automatic reply to ${sid}: ${describeError(err)}`);
       return this.postText(session, `⚠️ ${label}发送失败：${esc(describeError(err))}`);
     }
-    await this.postText(session, `<b>${label}</b>\n${esc(reply)}`);
+    // Silent: the visitor's message just rang, this copy is only for context.
+    await this.postText(session, `<b>${label}</b>\n${esc(reply)}`, { silent: true });
   }
 
   /** Tell operators (at most once an hour per conversation) that the AI is not answering. */
