@@ -22,7 +22,9 @@ jobs:
         with:
           node-version: 26
           cache: npm
-      - run: npm ci
+      - name: Use the npm version the README recommends
+        run: npm install -g npm@12.2.3
+      - run: npm ci --ignore-scripts
       - name: Audit runtime dependencies
         run: npm run audit
       - run: npm run typecheck

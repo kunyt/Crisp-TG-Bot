@@ -132,6 +132,17 @@ systemctl restart crisp-tg-bot
 
 回到最新版本时执行 `git checkout main && git pull`，然后重新构建。
 
+**升级 npm（可选）**
+
+npm 11 和 12 都可以使用，CI 使用 12.2.3。安装时出现的 `npm notice New major version of npm available` 只是提示，不是报错。需要升级时用 root 执行：
+
+```bash
+npm install -g npm@12.2.3
+npm -v
+```
+
+npm 12 默认不执行依赖包的安装脚本，本项目不受影响。
+
 ### 服务管理
 
 | 操作 | 命令 |
